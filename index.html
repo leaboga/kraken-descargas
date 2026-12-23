@@ -6,8 +6,8 @@
   <meta name="theme-color" content="#101c21">
   <meta name="referrer" content="no-referrer">
   <title>Kraken · Mapa del mundo</title>
-  <link rel="stylesheet" href="map.css?v=AA0374E49D22">
-  <script defer src="gpu.js?v=F20EE0F6DCA0"></script><script defer src="mobile.js?v=19C7EE1EABAC"></script><script defer src="map.js?v=9AF9F2C64A47"></script>
+  <link rel="stylesheet" href="map.css?v=AEB9CBB8B2CF">
+  <script defer src="gpu.js?v=E83CAF9D4093"></script><script defer src="mobile.js?v=79C58D968CFC"></script><script defer src="map.js?v=15B51A06F523"></script>
 </head>
 <body>
   <main id="atlas" data-mode="3d">
@@ -30,6 +30,13 @@
       </div>
     </header>
     <section id="tools" aria-label="Controles del mapa" hidden>
+      <div id="orbitControls" class="panel"></div>
+      <div id="depth" class="panel" hidden>
+        <label for="band">Capa</label>
+        <input id="band" type="range" min="0" max="0" step="1" aria-label="Altura de la capa">
+        <button id="surface" title="Volver a la superficie">Superficie</button>
+      </div>
+      <button id="findBand" class="panel" hidden>Sin cuevas acá · Buscar cerca</button>
       <div class="compass" aria-label="Norte" role="img">
         <span>N</span>
         <svg viewBox="0 0 36 36" aria-hidden="true"><path fill="#9aebc9" d="M18 1 25 18 18 15 11 18Z"/><path fill="#d8e7e1" d="M18 34 11 18 18 21 25 18Z"/></svg>

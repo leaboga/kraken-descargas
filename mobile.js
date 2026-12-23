@@ -53,12 +53,19 @@
     }catch{lastAddress=0;}
     finally{clearTimeout(timer);updating=false;}
   }
+  let lightMode='last';
+  window.addEventListener('kraken-light',e=>{
+    lightMode=e.detail;
+    window.dispatchEvent(new Event('kraken-clock'));
+  });
   function sky(){
+    if(lightMode!=='last')return {layers:info.layers,updated:info.updated+lightMode,
+      lightMode,dayTime:lightMode==='day'?6000:18000,rain:false,thunder:false,live:false,exact:true};
     const fresh=clock && Date.now()-clock.received<60000;
     const c=fresh?clock:info;
     const live=!!(fresh && c.live);
     const elapsed=live&&c.cycling?Math.max(0,Math.min(30000,Date.now()-c.ts)):0;
-    return {layers:info.layers,updated:info.updated,dayTime:c.dayTime+Math.floor(elapsed/50),rain:c.rain,thunder:c.thunder,live,exact:live&&c.exact};
+    return {layers:info.layers,updated:info.updated,dayTime:c.dayTime+Math.floor(elapsed/50),rain:c.rain,thunder:c.thunder,live,exact:!!c.exact,lightMode};
   }
   async function manifest(signal){
     if(!info||Date.now()-lastMap>120000){
@@ -95,7 +102,7 @@
       const raw=await read(file,file,controller.signal,true);
       const stream=new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'));
       const data=new Uint16Array(await new Response(stream).arrayBuffer());
-      if(data.length!==81920)throw new Error('Sector incompleto');
+      if(data.length<81920 || (data.length-81920)%7)throw new Error('Sector incompleto');
       if(cache.size>=capacity)cache.delete(cache.keys().next().value);
       cache.set(file,data);
       return data;
@@ -110,20 +117,22 @@
   function sectors(p) {
     const halfW=p.w/(2*p.zoom), halfH=p.h/(2*p.zoom);
     const relief=p.mode==='3d';
-    const radius=halfW*Math.SQRT1_2+halfH*Math.sqrt(1.5)+44;
+    const a=Math.PI/4+(p.angle||0);
+    const radius=Math.hypot(halfW,halfH*Math.sqrt(3))+90+
+      (Number.isFinite(p.focusY)?Math.min(192,Math.SQRT2*Math.abs(p.focusY-(p.y??70))):0);
     const rx=relief ? radius : halfW, rz=relief ? radius : halfH;
     const list=[], neighbors=[];
     for (const step of [1,4,16]) {
       const size=128*step;
       const x0=Math.floor((p.x-rx)/size), x1=Math.floor((p.x+rx)/size);
       const z0=Math.floor((p.z-rz)/size), z1=Math.floor((p.z+rz)/size);
-      if ((x1-x0+1)*(z1-z0+1)>36 && step!==16) continue;
+      if ((x1-x0+1)*(z1-z0+1)>(step===1 && p.zoom>=6?65:36) && step!==16) continue;
       for (let x=x0-1;x<=x1+1;x++) for (let z=z0-1;z<=z1+1;z++) {
         const file=(info.indices?.[p.layer]?info.band:info.files)[[p.layer,step,x,z].join('/')];
         if (!file) continue;
         const dx=(x+.5)*size-p.x, dz=(z+.5)*size-p.z;
         const outside=x<x0 || x>x1 || z<z0 || z>z1 ||
-          (relief && Math.abs(dx-dz)>halfW*Math.SQRT2+size+32);
+          (relief && !p.rotating && Math.abs(dx*Math.cos(a)-dz*Math.sin(a))>halfW+size*Math.SQRT1_2+32);
         (outside ? neighbors : list).push({file,x,z,step,dist:dx*dx+dz*dz});
       }
       break;
@@ -142,19 +151,62 @@
     },650);
   }
 
+  const indices=new Map();
+  let active;
+  window.krakenEmpty=empty=>{
+    const hint=document.getElementById('findBand');
+    if(hint)hint.hidden=!empty || !active?.index;
+  };
+  window.addEventListener('kraken-find',async()=>{
+    const view=active;
+    if(!view?.index)return;
+    const {p}=view;
+    const candidates=[];
+    for(const [key,file] of Object.entries(info.band)){
+      const [z,x,step]=key.split('/').reverse().map(Number);
+      if(step===1)candidates.push({file,x,z,d:Math.hypot(x*128+64-p.x,z*128+64-p.z)});
+    }
+    candidates.sort((a,b)=>a.d-b.d);
+    const button=document.getElementById('findBand');
+    button.disabled=true;
+    try{
+      let target=null,score=-1;
+      for(const item of candidates.slice(0,12)){
+        const data=await tile(item.file);
+        if(active?.index!==view.index)return;
+
+        // Choose a populated patch, not just the midpoint of a sparse tile.
+        for(let j=0;j<128;j+=8)for(let i=0;i<128;i+=8){
+          let n=0,last;
+          for(let z=j;z<j+8;z++)for(let x=i;x<i+8;x++){
+            if(data[(z*128+x)*5]!==32768){n++;last={x:item.x*128+x,z:item.z*128+z};}
+          }
+          if(n && n>score){score=n;target=last;}
+        }
+        if(score>=24)break;
+      }
+      if(target){
+        window.dispatchEvent(new CustomEvent('kraken-center',{detail:target}));
+        button.textContent='Sin cuevas acá · Buscar cerca';
+      }else button.textContent='Franja vacía · Probá otra altura';
+    }catch{button.textContent='Reintentar búsqueda';}
+    finally{button.disabled=false;}
+  });
   async function draw(p,signal,present,preview=false) {
     clearTimeout(warming);
     const index=info.indices?.[p.layer];
     if(index && info.loaded!==index){
-      const band=json(await read(index,index,signal,true));
+      const band=indices.get(index)??json(await read(index,index,signal,true));
+      if(indices.size>=8)indices.delete(indices.keys().next().value);
+      indices.set(index,band);
       signal.throwIfAborted();
       if(info.indices?.[p.layer]!==index)return;
       info.band=band;
       info.loaded=index;
     }
     const {list,neighbors}=sectors(p);
-    const emptyHint=document.getElementById('bandHint');
-    if(emptyHint)emptyHint.hidden=!index || list.length>0;
+    active={index,p};
+    if(!index || !list.length)window.krakenEmpty(!list.length);
     const needed=new Set(list.map(n=>n.file));
     // Keep downloads useful to this camera. A large pan or dimension change
     // must not sit behind stale requests from a previous view.
@@ -210,25 +262,45 @@
   window.KrakenStatic.frame=draw;
 })();
 
-// Native pickers keep long modded dimension names accessible on small screens.
+
 (() => {
-  const world=document.getElementById('world');
-  const hint=document.createElement('div');
-  hint.id='bandHint';
-  hint.hidden=true;
-  hint.textContent='Sin cuevas guardadas en esta zona';
-  document.getElementById('readout').append(hint);
-  const dim=document.createElement('select'), level=document.createElement('select');
+  const $=id=>document.getElementById(id);
+  const dim=document.createElement('select'),light=document.createElement('select');
   dim.setAttribute('aria-label','Dimensión');
-  level.setAttribute('aria-label','Capa de terreno');
-  const emit=e=>window.dispatchEvent(new CustomEvent('kraken-layer',{detail:e.target.value}));
-  dim.onchange=level.onchange=emit;
-  let previous='';
+  light.setAttribute('aria-label','Iluminación');
+  light.append(new Option('Último estado','last'),new Option('Día','day'),new Option('Noche','night'));
+  const emit=(type,detail)=>window.dispatchEvent(new CustomEvent('kraken-'+type,{detail}));
+  const slider=$('band');
+  let bands=[],dimension,previous='',timer;
+  function show(n){
+    const y=bands[n]?.y;
+    const text=y==null?'Superficie':'Y '+(y-8)+' a '+(y+7);
+    $('surface').textContent=text;
+    slider.setAttribute('aria-valuetext',text);
+    slider.style.setProperty('--pos',100*n/Math.max(1,Number(slider.max))+'%');
+  }
+  function select(id){
+    clearTimeout(timer);
+    timer=null;
+    $('findBand').hidden=true;
+    emit('layer',id);
+  }
+  dim.onchange=()=>select(dim.value);
+  light.onchange=()=>emit('light',light.value);
+  $('surface').onclick=()=>select(dimension);
+  $('findBand').onclick=()=>emit('find');
+  slider.oninput=()=>{
+    clearTimeout(timer);
+    show(+slider.value);
+    const next=bands[+slider.value];
+    timer=setTimeout(()=>select(next.id),95);
+  };
+  slider.onchange=()=>select(bands[+slider.value].id);
   window.krakenLayers=(layers,id)=>{
     const current=layers.find(l=>l.id===id);
     if(!current)return;
-    const dimension=current.dimension??current.id;
-    const fingerprint=JSON.stringify([dimension,layers.map(l=>[l.id,l.name])]);
+    dimension=current.dimension??current.id;
+    const fingerprint=JSON.stringify([dimension,layers.map(l=>l.id)]);
     if(previous!==fingerprint){
       previous=fingerprint;
       const worlds=layers.filter(l=>l.y==null);
@@ -241,16 +313,20 @@
         }
       }
       dim.replaceChildren(...choices);
-      const bands=layers.filter(l=>l.dimension===dimension && Number.isFinite(l.y));
-      level.replaceChildren(new Option('Superficie',dimension),...bands.map(l=>new Option('Y '+(l.y-8)+' a '+(l.y+7),l.id)));
-      level.disabled=!bands.length;
+      bands=layers.filter(l=>l.dimension===dimension && Number.isFinite(l.y)).sort((a,b)=>a.y-b.y);
+      bands.push(worlds.find(l=>l.id===dimension));
+      slider.max=bands.length-1;
+      $('depth').hidden=bands.length<2;
       if(!dim.isConnected){
-        world.classList.add('pickers');
-        world.append(dim,level);
-        document.getElementById('layers').hidden=true;
+        $('world').classList.add('pickers');
+        $('world').append(dim,light);
+        $('layers').hidden=true;
       }
     }
     dim.value=dimension;
-    level.value=id;
+    if(!timer){
+      slider.value=bands.findIndex(l=>l.id===id);
+      show(+slider.value);
+    }
   };
 })();

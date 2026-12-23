@@ -101,3 +101,20 @@ h1 {display:flex;align-items:center;gap:9px;margin:0;padding:0 14px;line-height:
   .pickers select {max-width:26vw;font-size:13px}
   .pickers select:last-child {max-width:35vw}
 }
+
+#depth,#findBand {position:absolute;top:calc(var(--top) + 56px);left:var(--left);font-size:13px}
+#depth {display:flex;align-items:center;gap:9px;padding:0 8px 0 12px;max-width:calc(100% - var(--left) - var(--right));width:384px;box-sizing:border-box}
+#band {appearance:none;background:linear-gradient(to right,var(--mint) var(--pos),var(--line) var(--pos)) center / 100% 5px no-repeat;margin:0;min-width:30px;flex:1;height:42px;cursor:pointer;touch-action:none}
+#band::-webkit-slider-thumb {appearance:none;border-radius:50%;background:var(--mint);width:19px;height:19px;box-shadow:0 0 0 3px #142427}
+#band::-moz-range-thumb {border:0;border-radius:50%;background:var(--mint);width:19px;height:19px}
+#surface {color:var(--mint);min-width:102px;min-height:40px;font-variant-numeric:tabular-nums}
+#findBand {top:calc(var(--top) + 108px);padding:0 12px;color:var(--mint)}
+#orbitControls {position:absolute;right:calc(var(--right) + 60px);bottom:var(--bottom);display:flex}
+#orbitControls:empty,[data-mode="2d"] #orbitControls {display:none}
+@media(max-width:485px){
+ #orbitControls {bottom:calc(var(--bottom) + 62px)}
+ #orbitControls button {min-width:39px}
+ #readout {font-size:11px;padding:6px 8px}
+}
+@media(max-width:365px){#orbitControls {bottom:calc(var(--bottom) + 152px)}}
+@media(max-height:380px) and (min-width:500px) {#orbitControls {bottom:calc(var(--bottom) + 64px);right:var(--right)}}

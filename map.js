@@ -23,7 +23,7 @@
 
   const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
   const rx = Math.SQRT1_2, ry = Math.sqrt(1 / 6);
-  const camera = { x: 0, z: 0, zoom: 14, mode: '3d' };
+  const camera = { x: 0, z: 0, zoom: 14, mode: '3d', angle:0, focusY:null };
   const pointers = new Map();
   let layers = [], layer, frame, viewport;
   let clockPending=false;
@@ -31,6 +31,8 @@
   const smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches;
   let timer, drawing, busy = false, retryAt = 0, metadataAt = 0, revision = 0;
   let due = Infinity, work, lastMotion = -Infinity, lastDraw = -Infinity;
+  const compass=document.querySelector('.compass svg'), north=document.querySelector('.compass span');
+  let orbit=false, orbitFrame, lastTurn=0, rotating=false, tap, pickSerial=0, twist=0;
 
   let hd = !location.hostname.endsWith('.lhr.life'), updated;
   $('hd').setAttribute('aria-pressed', String(hd));
@@ -53,13 +55,17 @@
     viewport = { width, height, dpi, w: Math.max(128, Math.floor(w * dpi)), h: Math.max(128, Math.floor(h * dpi)) };
   }
 
-  function project(x, z, scale) {
-    return camera.mode === '3d' ? [(x-z)*rx*scale, (x+z)*ry*scale] : [x*scale, z*scale];
+  function project(x, z, scale, angle=0) {
+    const a=Math.PI/4+angle;
+    return camera.mode==='3d' ? [(x*Math.cos(a)-z*Math.sin(a))*scale,
+      (x*Math.sin(a)+z*Math.cos(a))*scale/Math.sqrt(3)] : [x*scale,z*scale];
   }
   function unproject(x, y) {
     const scale = camera.zoom / viewport.dpi;
     if (camera.mode === '2d') return [x / scale, y / scale];
-    return [(x/rx + y/ry) / (2*scale), (y/ry - x/rx) / (2*scale)];
+    const a=Math.PI/4+camera.angle;
+    return [(x*Math.cos(a)+Math.sqrt(3)*y*Math.sin(a))/scale,
+            (-x*Math.sin(a)+Math.sqrt(3)*y*Math.cos(a))/scale];
   }
 
   function paint() {
@@ -67,7 +73,7 @@
     if (!layer) return;
     const scale = camera.zoom / viewport.dpi;
     if (frame && frame.mode === camera.mode && frame.layer === layer.id) {
-      const [x, y] = project(frame.x-camera.x, frame.z-camera.z, scale);
+      const [x, y] = project(frame.x-camera.x, frame.z-camera.z, scale,frame.angle);
       const ratio = Math.max(scale * frame.dpi / frame.zoom,
         viewport.width*frame.dpi/frame.w, viewport.height*frame.dpi/frame.h);
       const left = Math.max(0,(frame.w*ratio/frame.dpi-viewport.width)/2);
@@ -78,6 +84,13 @@
       // the last good image completely off screen.
       frame.img.style.transform = 'translate3d(calc(-50% + '+clamp(x,-left,left)+'px),calc(-50% + '+
         clamp(y+drift,-top,top)+'px),0) scale('+ratio+')';
+    }
+    if (direct && compass && north) {
+      const a=Math.PI/4+(frame?.angle || 0);
+      const dir=camera.mode==='3d'?Math.atan2(Math.sin(a),Math.cos(a)/Math.sqrt(3)):0;
+      compass.style.transform='rotate('+dir+'rad)';
+      north.style.cssText='left:50%;top:50%;right:auto;transform:translate(-50%,-50%) translate('+
+        17*Math.sin(dir)+'px,'+(-17*Math.cos(dir))+'px)';
     }
     $('coords').textContent = 'X ' + Math.round(camera.x) + '   Z ' + Math.round(camera.z);
     const unit = 10 ** Math.floor(Math.log10(75 / scale));
@@ -113,11 +126,14 @@
         work.controller.abort();
     }
     // Throttle rather than debounce. Long drags keep requesting new terrain.
-    const gap = direct ? 58 : 240;
+    const gap = orbit || rotating ? 32 : direct ? 58 : 240;
     schedule(delay ? Math.max(0,gap-(performance.now()-lastDraw)) : 0,true);
   }
 
   function center(fit) {
+    stopOrbit();
+    camera.angle=0;
+    camera.focusY=null;
     const { minX, minZ, maxX, maxZ } = layer;
     camera.x = (minX + maxX) / 2;
     camera.z = (minZ + maxZ) / 2;
@@ -148,6 +164,8 @@
     $('worldName').textContent = next.name;
     $('tools').hidden = $('world').hidden = false;
     if (change) {
+      stopOrbit();
+      camera.focusY=null;
       if (!frame) notice('Cargando el mundo…');
       else frame.img.style.opacity = '0.68';
       if (reset) center(false);
@@ -157,6 +175,14 @@
   }
   window.addEventListener('kraken-layer', e=>{
     if (layer?.id!==e.detail) choose(layers.find(l=>l.id===e.detail));
+  });
+  window.addEventListener('kraken-center',({detail})=>{
+    if (!layer || !Number.isFinite(detail?.x) || !Number.isFinite(detail.z)) return;
+    stopOrbit();
+    camera.focusY=null;
+    camera.x=detail.x;
+    camera.z=detail.z;
+    changed(0);
   });
   async function get(path, signal) {
     if (window.KrakenStatic) return window.KrakenStatic(path, token, signal);
@@ -173,7 +199,8 @@
     const minutes = (360 + Math.floor(ticks * 60 / 1000)) % 1440;
     const clock = [Math.floor(minutes/60), minutes % 60].map(n => String(n).padStart(2,'0')).join(':');
     const weather = data.rain ? (data.thunder ? 'Tormenta' : 'Lluvia') : (ticks >= 13000 && ticks <= 23000 ? 'Noche' : 'Despejado');
-    $('sky').textContent = (data.live ? weather : 'Último registro') + ' · ' + (data.exact ? '' : '≈ ') + clock;
+    const label=data.lightMode==='day'?'Día':data.lightMode==='night'?'Noche':data.live?weather:'Último estado';
+    $('sky').textContent = label + ' · ' + (data.exact ? '' : '≈ ') + clock;
     updated = [data.updated, Math.floor(ticks/300), weather, data.live].join('|');
     layers = data.layers;
     if (!layers.length) {
@@ -209,14 +236,14 @@
     img.style.opacity='';
     const start=performance.now();
     let drift=0;
-    if (smooth && old?.layer===params.layer && old.mode===params.mode) {
+    if (smooth && old?.layer===params.layer && old.mode===params.mode && params.focusY==null) {
       // Moving over a tree or cliff changes the projected origin. Ease just
       // this height correction, without delaying the user's touch translation.
       drift=old.drift*Math.max(0,1-(start-old.start)/170)**2 +
         (old.altitude-altitude)*2*ry*camera.zoom/viewport.dpi;
       drift=clamp(drift,-viewport.height*.2,viewport.height*.2);
     }
-    frame={...params,img,dpi,updated,building,version,altitude,drift,start};
+    frame={...params,img,dpi,updated,building,version,altitude,drift,start,pick:source.krakenPick};
     if (old?.img!==img) terrain.replaceChildren(img);
     if (old?.img.src) URL.revokeObjectURL(old.img.src);
     atlas.classList.add('has-map');
@@ -242,7 +269,7 @@
         return;
       }
       const moving=direct && frame && performance.now()-lastMotion<115;
-      const quality=moving ? 0.68 : 1;
+      const quality=orbit || rotating ? 0.66 : moving ? 0.68 : 1;
       const dpi=viewport.dpi*quality;
       const params={lite:hd?0:1,layer:layer.id,
         x:direct ? camera.x : Math.round(camera.x), z:direct ? camera.z : Math.round(camera.z),
@@ -252,6 +279,11 @@
       lastDraw=performance.now();
       if (direct) {
         params.y=layer.y;
+        params.angle=camera.angle;
+        params.focusY=camera.focusY;
+        params.rotating=orbit || rotating;
+        params.screenW=viewport.width*dpi;
+        params.screenH=viewport.height*dpi;
         await window.KrakenStatic.frame(params,controller.signal,(canvas,altitude,partial=false)=>{
           if (!controller.signal.aborted) present(canvas,params,dpi,version,partial||moving,altitude);
         },!frame);
@@ -293,7 +325,7 @@
       clearTimeout(timeout);
       work=null;
       busy=false;
-      const gap=direct?58:240;
+      const gap=orbit || rotating ? 32 : direct?58:240;
       schedule(version===revision && !clockPending ? delay :
         (controller.signal.aborted ? 0 : Math.max(0,gap-(performance.now()-lastDraw))));
       clockPending=false;
@@ -304,47 +336,182 @@
     metadataAt=0;
     if(!busy) schedule(0); else clockPending=true;
   });
+  const controls=$('orbitControls');
+  function control(id,label,path,action) {
+    const button=document.createElement('button');
+    button.type='button';
+    button.id=id;
+    button.title=label;
+    button.setAttribute('aria-label',label);
+    const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+    const icon=document.createElementNS(svg.namespaceURI,'path');
+    svg.setAttribute('viewBox','0 0 24 24');
+    svg.setAttribute('aria-hidden','true');
+    icon.setAttribute('d',path);
+    svg.append(icon);
+    button.append(svg);
+    button.onclick=action;
+    controls.append(button);
+    return button;
+  }
+  function updateOrbitButton() {
+    const button=$('orbitToggle');
+    if (!button) return;
+    button.setAttribute('aria-pressed',String(orbit));
+    button.title=orbit?'Detener órbita':'Orbitar el centro';
+    button.setAttribute('aria-label',button.title);
+    button.style.color=orbit?'var(--mint)':'';
+    button.querySelector('path').setAttribute('d',orbit?'M8 5v14m8-14v14':
+      'M8 18c-3-1-5-3-5-6 0-4 4-7 9-7s9 3 9 7-4 7-9 7m3-3-3 3 3 3M10 9l5 3-5 3z');
+  }
+  function stopOrbit() {
+    pickSerial++;
+    rotating=false;
+    if (!orbit) return;
+    orbit=false;
+    cancelAnimationFrame(orbitFrame);
+    updateOrbitButton();
+    if (layer) changed(0);
+  }
+  function tick(t) {
+    if (!orbit) return;
+    if (!busy && t-lastTurn>=31) {
+      camera.angle=(camera.angle+Math.min(90,t-lastTurn)*Math.PI/15000)%(2*Math.PI);
+      lastTurn=t;
+      changed(0);
+    }
+    orbitFrame=requestAnimationFrame(tick);
+  }
+  function beginOrbit() {
+    if (!direct || camera.mode!=='3d' || !frame || !layer) return;
+    if (orbit) return;
+    orbit=true;
+    lastTurn=performance.now();
+    lastMotion=-Infinity;
+    updateOrbitButton();
+    changed(0);
+    orbitFrame=requestAnimationFrame(tick);
+  }
+  function toggleOrbit() {
+    if (orbit) stopOrbit();
+    else beginOrbit();
+  }
+  function turn(radians) {
+    if (!direct || camera.mode!=='3d' || !layer) return;
+    stopOrbit();
+    camera.angle=(camera.angle+radians)%(Math.PI*2);
+    lastMotion=performance.now();
+    changed(0);
+  }
+  if (direct && controls) {
+    controls.setAttribute('role','group');
+    controls.setAttribute('aria-label','Girar la vista');
+    control('orbitLeft','Girar a la izquierda (Q)','M3 4v6h6M3 10a9 9 0 1 1 2 8',()=>turn(-Math.PI/12));
+    control('orbitToggle','Orbitar el centro','',toggleOrbit);
+    control('orbitRight','Girar a la derecha (E)','M21 4v6h-6m6 0a9 9 0 1 0-2 8',()=>turn(Math.PI/12));
+    updateOrbitButton();
+    $('help').textContent+=' En relieve, tocá un bloque para orbitarlo. Arrastrá para detener el giro. Girá con dos dedos, con el botón derecho o con Q y E. Espacio activa o detiene la órbita. Escape la detiene.';
+  }
+  async function focus(e) {
+    if (!frame?.pick || camera.mode!=='3d' || frame.mode!=='3d' || frame.layer!==layer.id) return;
+    const target=frame, serial=++pickSerial;
+    const bounds=target.img.getBoundingClientRect();
+    const px=(e.clientX-bounds.left)*target.w/bounds.width;
+    const py=(e.clientY-bounds.top)*target.h/bounds.height;
+    let hit;
+    try { hit=await target.pick(px,py); }
+    catch { return; }
+    if (!hit || serial!==pickSerial || layer?.id!==target.layer || camera.mode!=='3d') return;
+    camera.x=hit.x;
+    camera.z=hit.z;
+    camera.focusY=hit.y;
+    camera.angle=target.angle;
+    if (smooth) beginOrbit();
+    else changed(0);
+  }
+
   function mode(value) {
     if (camera.mode === value) return;
+    stopOrbit();
+    camera.focusY=null;
     atlas.dataset.mode = camera.mode = value;
     $('flat').setAttribute('aria-pressed', value === '2d');
     $('relief').setAttribute('aria-pressed', value === '3d');
     changed(0);
   }
 
-  // Keep the same world point under the moving midpoint of a pinch.
-  function move(fromX, fromY, toX, toY, factor = 1) {
+  // Keep the world point under the moving midpoint of a pinch or twist.
+  function move(fromX, fromY, toX, toY, factor = 1, radians = 0) {
     if (!layer) return;
-    const [x, z] = unproject(fromX, fromY);
-    camera.zoom = clamp(camera.zoom*factor, 0.05, 48);
-    const [nx, nz] = unproject(toX, toY);
-    camera.x += x-nx;
-    camera.z += z-nz;
+    const [x,z]=unproject(fromX,fromY);
+    camera.zoom=clamp(camera.zoom*factor,0.05,48);
+    camera.angle=(camera.angle+radians)%(Math.PI*2);
+    const [nx,nz]=unproject(toX,toY);
+    camera.x+=x-nx;
+    camera.z+=z-nz;
+    if (fromX!==toX || fromY!==toY) camera.focusY=null;
     lastMotion=performance.now();
     changed();
   }
-  function zoom(factor, x = 0, y = 0) { move(x,y,x,y,factor); }
-  function gesture() {
-    const [a, b = a] = pointers.values();
-    return [(a.x+b.x-viewport.width)/2, (a.y+b.y-viewport.height)/2, Math.max(2, Math.hypot(a.x-b.x,a.y-b.y))];
+  function zoom(factor,x=0,y=0) {
+    if (x || y) stopOrbit();
+    move(x,y,x,y,factor);
   }
-  terrain.addEventListener('pointerdown', e => {
-    if (!layer || e.button !== 0 || pointers.size >= 2) return;
-    terrain.setPointerCapture(e.pointerId);
-    pointers.set(e.pointerId, { x:e.clientX, y:e.clientY });
+  function gesture() {
+    const [a,b=a]=pointers.values();
+    return [(a.x+b.x-viewport.width)/2,(a.y+b.y-viewport.height)/2,
+      Math.max(2,Math.hypot(a.x-b.x,a.y-b.y)),Math.atan2(b.y-a.y,b.x-a.x)];
+  }
+  terrain.addEventListener('contextmenu',e=>{
+    if (direct && camera.mode==='3d') e.preventDefault();
   });
-  terrain.addEventListener('pointermove', e => {
-    if (!pointers.has(e.pointerId)) return;
-    const [x,y,d] = gesture();
-    pointers.set(e.pointerId, { x:e.clientX, y:e.clientY });
-    const [nx,ny,nd] = gesture();
-    move(x,y,nx,ny,nd/d);
+  terrain.addEventListener('pointerdown',e=>{
+    const manual=direct && camera.mode==='3d' && (e.button===2 || e.shiftKey);
+    if (!layer || (e.button!==0 && !manual) || pointers.size>=2) return;
+    stopOrbit();
+    tap=direct && !pointers.size && !manual && camera.mode==='3d' ?
+      {x:e.clientX,y:e.clientY,t:performance.now()} : null;
+    twist=0;
+    terrain.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId,{x:e.clientX,y:e.clientY,manual});
+  });
+  terrain.addEventListener('pointermove',e=>{
+    const previous=pointers.get(e.pointerId);
+    if (!previous) return;
+    if (tap && Math.hypot(e.clientX-tap.x,e.clientY-tap.y)<6) return;
+    tap=null;
+    const [x,y,d,a]=gesture();
+    pointers.set(e.pointerId,{x:e.clientX,y:e.clientY,manual:previous.manual});
+    const [nx,ny,nd,na]=gesture();
+    if (previous.manual && pointers.size===1) {
+      rotating=true;
+      move(0,0,0,0,1,(nx-x)*Math.PI/Math.max(220,viewport.width*.65));
+      return;
+    }
+    let change=0;
+    if (direct && camera.mode==='3d' && pointers.size===2 && d>12) {
+      twist+=Math.atan2(Math.sin(na-a),Math.cos(na-a));
+      if (rotating || Math.abs(twist)>.04) {
+        rotating=true;
+        change=twist;
+        twist=0;
+      }
+    }
+    move(x,y,nx,ny,nd/d,change);
   });
   function release(e) {
-    if (!pointers.delete(e.pointerId) || pointers.size) return;
+    if (!pointers.delete(e.pointerId)) return;
+    const wasRotating=rotating;
+    rotating=false;
+    if (pointers.size) { tap=null; return; }
     lastMotion=-Infinity;
-    if (frame?.building || frame?.version!==revision) schedule(0,true);
+    if (tap && e.type==='pointerup' && performance.now()-tap.t<500 &&
+        Math.hypot(e.clientX-tap.x,e.clientY-tap.y)<6) focus(e);
+    tap=null;
+    if (wasRotating) changed(0);
+    else if (frame?.building || frame?.version!==revision) schedule(0,true);
   }
+
   for (const type of ['lostpointercapture','pointerup','pointercancel'])
     terrain.addEventListener(type,release);
   terrain.addEventListener('wheel', e => {
@@ -353,15 +520,23 @@
     const delta = e.deltaY * (e.deltaMode ? 28 : 1);
     zoom(Math.exp(clamp(-delta/300,-1,1)), e.clientX-viewport.width/2, e.clientY-viewport.height/2);
   }, { passive:false });
-  terrain.addEventListener('dblclick', e => zoom(2, e.clientX-viewport.width/2, e.clientY-viewport.height/2));
+  terrain.addEventListener('dblclick', e => {
+    stopOrbit();
+    zoom(2,e.clientX-viewport.width/2,e.clientY-viewport.height/2);
+  });
   terrain.addEventListener('keydown', e => {
     if (!layer || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key.startsWith('Arrow')) stopOrbit();
     const x = viewport.width*0.15, y = viewport.height*0.15;
     switch (e.key) {
       case 'ArrowLeft': move(-x,0,0,0); break;
       case 'ArrowRight': move(x,0,0,0); break;
       case 'ArrowUp': move(0,-y,0,0); break;
       case 'ArrowDown': move(0,y,0,0); break;
+      case 'q': case 'Q': turn(-Math.PI/12); break;
+      case 'e': case 'E': turn(Math.PI/12); break;
+      case ' ': if (e.repeat || !direct || camera.mode!=='3d') return; toggleOrbit(); break;
+      case 'Escape': stopOrbit(); break;
       case '+': case '=': zoom(1.6); break;
       case '-': zoom(1/1.6); break;
       case 'Home': center(false); break;
@@ -384,6 +559,7 @@
   });
   document.addEventListener('visibilitychange', () => {
     pointers.clear();
+    if (document.hidden) stopOrbit();
     schedule(0);
   });
   window.addEventListener('online', () => schedule(0));
