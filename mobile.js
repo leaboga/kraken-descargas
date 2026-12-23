@@ -7,20 +7,39 @@
   async function read(url,label,signal,immutable=false){
     const res=await fetch(url,{signal,referrerPolicy:'no-referrer',credentials:'omit',cache:immutable?'force-cache':'no-store',redirect:'error'});
     if(!res.ok)throw new Error("Mapa no disponible");
-    const data=new Uint8Array(await res.arrayBuffer());
+    return decrypt(new Uint8Array(await res.arrayBuffer()),label);
+  }
+  async function decrypt(data,label){
     if(data.length<28||data.length>16777216)throw new Error("Formato inválido");
     try{return await crypto.subtle.decrypt({name:'AES-GCM',iv:data.subarray(0,12),additionalData:new TextEncoder().encode(label)},key,data.subarray(12));}
     catch{throw fail();}
   }
   function json(data){return JSON.parse(new TextDecoder().decode(data));}
+  let lastLookup=0;
+  async function resolveClock(signal){
+    // Raw GitHub can retain the previous allocation for several minutes.
+    // Ask the repository API only after a failed clock request.
+    if(endpoint && Date.now()-lastLookup>120000){
+      lastLookup=Date.now();
+      try{
+        const r=await fetch('https://api.github.com/repos/leaboga/kraken-descargas/contents/address.bin?ref=map-clock',
+          {signal,cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer'});
+        if(r.ok){
+          const b64=(await r.json()).content;
+          if(b64 && b64.length<4096)return json(await decrypt(Uint8Array.from(atob(b64),c=>c.charCodeAt(0)),'address'));
+        }
+      }catch{}
+    }
+    return json(await read('https://raw.githubusercontent.com/leaboga/kraken-descargas/map-clock/address.bin?t='+Math.floor(Date.now()/60000),'address',signal));
+  }
   async function syncClock(){
     // Fetch the tiny encrypted clock in the background. Drawing never waits for the host.
     if(updating)return;
     updating=true;
     const timeout=new AbortController(), timer=setTimeout(()=>timeout.abort(),24000);
     try{
-      if(Date.now()-lastAddress>90000||!endpoint){
-        const address=json(await read('https://raw.githubusercontent.com/leaboga/kraken-descargas/map-clock/address.bin?t='+Math.floor(Date.now()/60000),'address',timeout.signal));
+      if(!lastAddress||!endpoint){
+        const address=await resolveClock(timeout.signal);
         if(!/^https:\/\/[a-z0-9-]+\.app\.lhr\.life$/.test(address))throw new Error();
         endpoint=address;
         lastAddress=Date.now();
