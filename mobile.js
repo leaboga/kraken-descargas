@@ -67,13 +67,38 @@
     const elapsed=live&&c.cycling?Math.max(0,Math.min(30000,Date.now()-c.ts)):0;
     return {layers:info.layers,updated:info.updated,dayTime:c.dayTime+Math.floor(elapsed/50),rain:c.rain,thunder:c.thunder,live,exact:!!c.exact,lightMode};
   }
+  async function shapes(name,signal){
+    const raw=await read(name,name,signal,true);
+    const stream=new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'));
+    const payload=await new Response(stream).json();
+    const size=Object.values(payload.shapes).reduce((n,m)=>n+m.faces.length,0);
+    if(size>16384)throw new Error('Demasiadas caras');
+    const vertices=new Float32Array(4096*Math.max(1,Math.ceil(size/128)));
+    const models=new Map();
+    let index=0;
+    for(const [id,model] of Object.entries(payload.shapes)){
+      for(const face of model.faces){
+        face.index=index++;
+        let o=face.index*32;
+        for(const i of [0,1,3,2]){
+          for(let j=0;j<5;j++)vertices[o+j]=face.v[5*i+j];
+          o+=8;
+        }
+        delete face.v;
+      }
+      models.set(+id,model);
+    }
+    return {vertices,models,turf:payload.turf,edge:payload.edge,dirt:payload.dirt,grass:new Set(payload.grass),rims:new Set(payload.rims)};
+  }
   async function manifest(signal){
     if(!info||Date.now()-lastMap>120000){
       try{
         const next=json(await read('map.bin?t='+Math.floor(Date.now()/60000),'map.bin',signal));
-        if(next.atlas!==info?.atlas){
-          const image=await read(next.atlas,next.atlas,signal,true);
+        if(next.atlas!==info?.atlas || next.models!==info?.models){
+          const [image,models]=await Promise.all([read(next.atlas,next.atlas,signal,true),
+            next.models?shapes(next.models,signal):null]);
           const decoded=await createImageBitmap(new Blob([image],{type:'image/png'}),{premultiplyAlpha:'none'});
+          decoded.models=models;
           atlas?.close();
           atlas=decoded;
         }
@@ -86,7 +111,13 @@
   const pending=new Map();
   const capacity=navigator.deviceMemory<=4?72:108;
   let warming;
+  async function unpack(name,signal){
+    const raw=await read(name,name,signal,true);
+    const stream=new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return new Uint16Array(await new Response(stream).arrayBuffer());
+  }
   function tile(file) {
+    const [sector,base]=file.split(':');
     // The same encrypted file is often shared between consecutive views. Keep
     // in-flight fetches independent of a gesture and evict by last use.
     if (cache.has(file)) {
@@ -99,9 +130,16 @@
     const controller=new AbortController();
     const timeout=setTimeout(()=>controller.abort(),25000);
     const promise=(async()=>{
-      const raw=await read(file,file,controller.signal,true);
-      const stream=new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'));
-      const data=new Uint16Array(await new Response(stream).arrayBuffer());
+      const [data,support]=await Promise.all([unpack(sector,controller.signal),base&&unpack(base,controller.signal)]);
+      if(support){
+        if(support.length%3 || support.length>49152)throw new Error('Soportes inválidos');
+        const table=new Uint16Array(32768);
+        for(let i=0;i<support.length;i+=3){
+          table[support[i]*2]=support[i+1];
+          table[support[i]*2+1]=support[i+2];
+        }
+        data.support=table;
+      }
       if(data.length<81920 || (data.length-81920)%7)throw new Error('Sector incompleto');
       if(cache.size>=capacity)cache.delete(cache.keys().next().value);
       cache.set(file,data);
@@ -120,7 +158,9 @@
     const a=Math.PI/4+(p.angle||0);
     const radius=Math.hypot(halfW,halfH*Math.sqrt(3))+90+
       (Number.isFinite(p.focusY)?Math.min(192,Math.SQRT2*Math.abs(p.focusY-(p.y??70))):0);
-    const rx=relief ? radius : halfW, rz=relief ? radius : halfH;
+    const ground=p.mode==='ground';
+    const rx=ground?(p.far??104)+8:relief?radius:halfW;
+    const rz=ground?rx:relief?radius:halfH;
     const list=[], neighbors=[];
     for (const step of [1,4,16]) {
       const size=128*step;
@@ -128,7 +168,9 @@
       const z0=Math.floor((p.z-rz)/size), z1=Math.floor((p.z+rz)/size);
       if ((x1-x0+1)*(z1-z0+1)>(step===1 && p.zoom>=6?65:36) && step!==16) continue;
       for (let x=x0-1;x<=x1+1;x++) for (let z=z0-1;z<=z1+1;z++) {
-        const file=(info.indices?.[p.layer]?info.band:info.files)[[p.layer,step,x,z].join('/')];
+        const label=[p.layer,step,x,z].join('/');
+        const sector=(info.indices?.[p.layer]?info.band:info.files)[label];
+        const file=sector && info.supports?.[label]?sector+':'+info.supports[label]:sector;
         if (!file) continue;
         const dx=(x+.5)*size-p.x, dz=(z+.5)*size-p.z;
         const outside=x<x0 || x>x1 || z<z0 || z>z1 ||

@@ -6,8 +6,8 @@
   <meta name="theme-color" content="#101c21">
   <meta name="referrer" content="no-referrer">
   <title>Kraken · Mapa del mundo</title>
-  <link rel="stylesheet" href="map.css?v=AEB9CBB8B2CF">
-  <script defer src="gpu.js?v=E83CAF9D4093"></script><script defer src="mobile.js?v=79C58D968CFC"></script><script defer src="map.js?v=15B51A06F523"></script>
+  <link rel="stylesheet" href="map.css?v=2ADDA8E5E722">
+  <script defer src="gpu.js?v=0EA3C499B57B"></script><script defer src="ground.js?v=0173208EA67B"></script><script defer src="mobile.js?v=C8A456EB5547"></script><script defer src="map.js?v=3F08E7EA7701"></script>
 </head>
 <body>
   <main id="atlas" data-mode="3d">
@@ -30,6 +30,7 @@
       </div>
     </header>
     <section id="tools" aria-label="Controles del mapa" hidden>
+      <div id="groundControls" hidden></div>
       <div id="orbitControls" class="panel"></div>
       <div id="depth" class="panel" hidden>
         <label for="band">Capa</label>
@@ -49,6 +50,7 @@
       <div class="switch panel" role="group" aria-label="Vista">
         <button id="flat" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2zM9 3v16m6-14v16"/></svg>Plano</button>
         <button id="relief" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5v10l-9 5-9-5V7zm0 20V12L3 7m9 5 9-5"/></svg>Relieve</button>
+        <button id="explore" hidden aria-pressed="false" title="Vista desde el suelo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12q10-15 20 0-10 15-20 0Z"/><circle cx="12" cy="12" r="3"/></svg>Explorar</button>
       </div>
       <div class="actions">
         <div class="panel">

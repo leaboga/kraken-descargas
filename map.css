@@ -118,3 +118,22 @@ h1 {display:flex;align-items:center;gap:9px;margin:0;padding:0 14px;line-height:
 }
 @media(max-width:365px){#orbitControls {bottom:calc(var(--bottom) + 152px)}}
 @media(max-height:380px) and (min-width:500px) {#orbitControls {bottom:calc(var(--bottom) + 64px);right:var(--right)}}
+
+[data-mode="ground"] :is(.actions,#orbitControls){display:none}
+#groundControls .panel {display:grid;position:absolute;bottom:calc(var(--bottom) + 63px);padding:2px}
+#groundControls .walk {left:var(--left);grid-template-columns:repeat(3,1fr)}
+#groundControls .elevation {right:var(--right);grid-template-columns:1fr}
+#groundControls button {color:var(--mint);min-height:42px;min-width:42px}
+[data-mode="ground"] #readout {bottom:calc(var(--bottom) + 205px)}
+[data-mode="ground"] #depth {display:none}
+[data-mode="ground"] #findBand {top:calc(var(--top) + 60px)}
+@media(max-width:490px) {
+ .switch button {padding:0 9px;font-size:13px;gap:4px}
+ .switch svg {width:16px}
+}
+@media(max-width:390px){.switch button{padding:0 7px}}
+@media(max-width:360px){.switch button svg{display:none}}
+@media(max-height:510px) and (min-width:510px){
+ [data-mode="ground"] #readout {left:auto;right:var(--right);bottom:var(--bottom)}
+ #groundControls .walk {left:auto;right:calc(var(--right) + 68px)}
+}

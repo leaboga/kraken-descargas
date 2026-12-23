@@ -33,6 +33,17 @@
   let due = Infinity, work, lastMotion = -Infinity, lastDraw = -Infinity;
   const compass=document.querySelector('.compass svg'), north=document.querySelector('.compass span');
   let orbit=false, orbitFrame, lastTurn=0, rotating=false, tap, pickSerial=0, twist=0;
+  const ground=direct && $('explore') && $('groundControls') && window.KrakenGround?.({
+    camera,exit:()=>mode('3d'),redraw(settled=false) {
+      lastMotion=settled ? -Infinity : performance.now();
+      changed(settled ? 0 : 1);
+    }
+  });
+  if (ground) {
+    $('explore').hidden=false;
+    $('explore').onclick=()=>mode('ground');
+    $('help').textContent+=' En Explorar, arrastrá para mirar o usá las flechas. Movete con W, A, S y D. Subí con E y bajá con Q. Espacio vuelve al suelo y Escape sale de Explorar.';
+  }
 
   let hd = !location.hostname.endsWith('.lhr.life'), updated;
   $('hd').setAttribute('aria-pressed', String(hd));
@@ -72,7 +83,8 @@
     drawing = null;
     if (!layer) return;
     const scale = camera.zoom / viewport.dpi;
-    if (frame && frame.mode === camera.mode && frame.layer === layer.id) {
+    const exploring=camera.mode==='ground';
+    if (frame && !exploring && frame.mode === camera.mode && frame.layer === layer.id) {
       const [x, y] = project(frame.x-camera.x, frame.z-camera.z, scale,frame.angle);
       const ratio = Math.max(scale * frame.dpi / frame.zoom,
         viewport.width*frame.dpi/frame.w, viewport.height*frame.dpi/frame.h);
@@ -87,12 +99,15 @@
     }
     if (direct && compass && north) {
       const a=Math.PI/4+(frame?.angle || 0);
-      const dir=camera.mode==='3d'?Math.atan2(Math.sin(a),Math.cos(a)/Math.sqrt(3)):0;
+      const dir=exploring ? a : camera.mode==='3d'?Math.atan2(Math.sin(a),Math.cos(a)/Math.sqrt(3)):0;
       compass.style.transform='rotate('+dir+'rad)';
       north.style.cssText='left:50%;top:50%;right:auto;transform:translate(-50%,-50%) translate('+
         17*Math.sin(dir)+'px,'+(-17*Math.cos(dir))+'px)';
     }
-    $('coords').textContent = 'X ' + Math.round(camera.x) + '   Z ' + Math.round(camera.z);
+    const y=exploring && ground.height!=null?'   Y '+ground.height.toFixed(1):'';
+    const block=exploring?Math.floor:Math.round;
+    $('coords').textContent = 'X ' + block(camera.x) + y + '   Z ' + block(camera.z);
+    if (exploring) return;
     const unit = 10 ** Math.floor(Math.log10(75 / scale));
     const factor = 5*unit*scale <= 75 ? 5 : 2*unit*scale <= 75 ? 2 : 1;
     const blocks = Math.max(1, Math.round(factor * unit));
@@ -126,12 +141,13 @@
         work.controller.abort();
     }
     // Throttle rather than debounce. Long drags keep requesting new terrain.
-    const gap = orbit || rotating ? 32 : direct ? 58 : 240;
+    const gap = orbit || rotating || camera.mode==='ground' ? 32 : direct ? 58 : 240;
     schedule(delay ? Math.max(0,gap-(performance.now()-lastDraw)) : 0,true);
   }
 
   function center(fit) {
     stopOrbit();
+    if (camera.mode==='ground') ground.reset();
     camera.angle=0;
     camera.focusY=null;
     const { minX, minZ, maxX, maxZ } = layer;
@@ -165,6 +181,7 @@
     $('tools').hidden = $('world').hidden = false;
     if (change) {
       stopOrbit();
+      if (camera.mode==='ground') ground.reset();
       camera.focusY=null;
       if (!frame) notice('Cargando el mundo…');
       else frame.img.style.opacity = '0.68';
@@ -179,6 +196,7 @@
   window.addEventListener('kraken-center',({detail})=>{
     if (!layer || !Number.isFinite(detail?.x) || !Number.isFinite(detail.z)) return;
     stopOrbit();
+    if (camera.mode==='ground') ground.reset();
     camera.focusY=null;
     camera.x=detail.x;
     camera.z=detail.z;
@@ -219,6 +237,11 @@
 
   function present(source, params, dpi, version, building, altitude=0) {
     if (layer?.id!==params.layer || camera.mode!==params.mode) return;
+    // Start looking toward open terrain, without flashing the obstructed frame.
+    if (params.mode==='ground' && ground.orient(params,source.openHeading)) {
+      changed(0);
+      return;
+    }
     const old=frame;
     let img=source;
     if (direct) {
@@ -231,12 +254,17 @@
       img.setAttribute('role','img');
       img.setAttribute('aria-label','Terreno de '+layer.name);
     }
-    img.style.width=params.w/dpi+'px';
-    img.style.height=params.h/dpi+'px';
+    const exploring=params.mode==='ground';
+    img.style.width=exploring?'100%':params.w/dpi+'px';
+    img.style.height=exploring?'100%':params.h/dpi+'px';
+    if (exploring) {
+      img.style.transform='translate3d(-50%,-50%,0)';
+      ground.update(altitude,params.eyeY);
+    }
     img.style.opacity='';
     const start=performance.now();
     let drift=0;
-    if (smooth && old?.layer===params.layer && old.mode===params.mode && params.focusY==null) {
+    if (!exploring && smooth && old?.layer===params.layer && old.mode===params.mode && params.focusY==null) {
       // Moving over a tree or cliff changes the projected origin. Ease just
       // this height correction, without delaying the user's touch translation.
       drift=old.drift*Math.max(0,1-(start-old.start)/170)**2 +
@@ -284,6 +312,13 @@
         params.rotating=orbit || rotating;
         params.screenW=viewport.width*dpi;
         params.screenH=viewport.height*dpi;
+        if (params.mode==='ground') {
+          // Perspective already uses the whole field of view. Don't apply
+          // orthographic overscan, which would crop the sky and narrow the lens.
+          params.w=Math.max(1,Math.round(params.screenW));
+          params.h=Math.max(1,Math.round(params.screenH));
+          ground.configure(params);
+        }
         await window.KrakenStatic.frame(params,controller.signal,(canvas,altitude,partial=false)=>{
           if (!controller.signal.aborted) present(canvas,params,dpi,version,partial||moving,altitude);
         },!frame);
@@ -325,7 +360,7 @@
       clearTimeout(timeout);
       work=null;
       busy=false;
-      const gap=orbit || rotating ? 32 : direct?58:240;
+      const gap=orbit || rotating || camera.mode==='ground' ? 32 : direct?58:240;
       schedule(version===revision && !clockPending ? delay :
         (controller.signal.aborted ? 0 : Math.max(0,gap-(performance.now()-lastDraw))));
       clockPending=false;
@@ -431,10 +466,21 @@
   }
 
   function mode(value) {
-    if (camera.mode === value) return;
+    if (camera.mode===value || (value==='ground' && !ground)) return;
     stopOrbit();
+    pointers.clear();
+    tap=null;
     camera.focusY=null;
     atlas.dataset.mode = camera.mode = value;
+    if (ground) {
+      if(value==='ground'){
+        camera.x=Math.floor(camera.x)+.5;
+        camera.z=Math.floor(camera.z)+.5;
+      }
+      ground.toggle(value==='ground');
+      $('explore').setAttribute('aria-pressed',value==='ground');
+      bar.parentElement.hidden=value==='ground';
+    }
     $('flat').setAttribute('aria-pressed', value === '2d');
     $('relief').setAttribute('aria-pressed', value === '3d');
     changed(0);
@@ -454,6 +500,7 @@
     changed();
   }
   function zoom(factor,x=0,y=0) {
+    if (camera.mode==='ground') {ground.zoom(factor);return;}
     if (x || y) stopOrbit();
     move(x,y,x,y,factor);
   }
@@ -483,6 +530,10 @@
     const [x,y,d,a]=gesture();
     pointers.set(e.pointerId,{x:e.clientX,y:e.clientY,manual:previous.manual});
     const [nx,ny,nd,na]=gesture();
+    if (camera.mode==='ground') {
+      ground.look(nx-x,ny-y,nd/d);
+      return;
+    }
     if (previous.manual && pointers.size===1) {
       rotating=true;
       move(0,0,0,0,1,(nx-x)*Math.PI/Math.max(220,viewport.width*.65));
@@ -526,6 +577,7 @@
   });
   terrain.addEventListener('keydown', e => {
     if (!layer || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (camera.mode==='ground') return;
     if (e.key.startsWith('Arrow')) stopOrbit();
     const x = viewport.width*0.15, y = viewport.height*0.15;
     switch (e.key) {

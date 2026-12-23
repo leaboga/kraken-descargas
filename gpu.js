@@ -10,7 +10,10 @@ layout(location=1) in uvec4 surface; // sprite, flags & face, sunlight, lower ma
 layout(location=2) in vec4 contact;  // west, east, north, south
 uniform vec2 pixel, offset, heading, aim;
 uniform float grid, altitude;
-uniform bool relief;
+uniform bool relief, ground;
+uniform vec4 camera;
+uniform float farPlane;
+uniform highp sampler2D geometry;
 uniform vec3 sun;
 out vec2 uv;
 out float shade;
@@ -27,7 +30,15 @@ void main() {
   material = uvec3(surface.xy,surface.w & 4095u);
   shade = float(surface.z);
   uv = vec2(u,v);
-  if (face == 0) {
+  if ((surface.w & 16384u)!=0u) {
+    int index=int(surface.w & 16383u);
+    ivec2 address=ivec2((index%128)*8+gl_VertexID*2,index/128);
+    vec4 point=texelFetch(geometry,address,0);
+    p+=point.xz*grid;
+    y+=(point.y-1.)*grid;
+    uv=vec2(point.w,texelFetch(geometry,address+ivec2(1,0),0).r);
+    material.z=0u;
+  } else if (face == 0) {
     p += uv*grid;
     float ao = mix(contact.x,contact.y,u) + mix(contact.z,contact.w,v);
     shade = max(shade*0.66667,shade-ao);
@@ -41,7 +52,7 @@ void main() {
     bool south = face == 2;
     bool reverse = (surface.w & 32768u)!=0u;
     float facing = south ? heading.x : heading.y;
-    if ((facing<0.0)!=reverse) { gl_Position=vec4(3.,3.,3.,1.); return; }
+    if (!ground && (facing<0.0)!=reverse) { gl_Position=vec4(3.,3.,3.,1.); return; }
     float edge = reverse ? 0.0 : 1.0;
     p += (south ? vec2(u,edge) : vec2(edge,u))*grid;
     if (reverse) uv.x=1.0-u;
@@ -57,7 +68,13 @@ void main() {
                                0.577350269*forward-0.816496581*y) : p;
   float depth = relief ? -(1.41421356*forward+y)/65536.0 : (face==3?-0.5:0.0);
   elevation = y+altitude;
-  gl_Position = vec4((screen-aim)*pixel,depth,1.0);
+  if(ground){
+    float d=-forward*camera.z+y*camera.w;
+    float up=y*camera.z+forward*camera.w;
+    const float near=0.055;
+    gl_Position=vec4(camera.x*dot(p,vec2(heading.x,-heading.y)),camera.y*up,
+      ((farPlane+near)*d-2.*near*farPlane)/(farPlane-near),d);
+  }else gl_Position = vec4((screen-aim)*pixel,depth,1.0);
 }`;
 
   const FRAGMENT = `#version 300 es
@@ -66,7 +83,9 @@ precision highp int;
 uniform sampler2D atlas;
 uniform vec2 sky;
 uniform float grid, mip;
-uniform bool picking;
+uniform bool picking, ground;
+uniform float farPlane;
+uniform vec3 haze;
 in vec2 uv;
 in float shade, elevation;
 flat in uvec3 material;
@@ -90,6 +109,8 @@ void main() {
   if (side) {
     float depth = uv.y*grid;
     float thick = max(1.0,float((flags >> 8u) & 63u));
+    // Only the exposed rim grows grass. Lower courses use plain soil.
+    if(!leaves && material.z!=0u && depth>=1.)id=material.z;
     if (leaves && depth >= thick && material.z != 0u) {
       id = material.z;
       leaves = false;
@@ -98,7 +119,8 @@ void main() {
     st.y = fract(st.y);
     light = max(shade*0.66667,shade-min(28.0,depth*4.0)-44.0*clamp(1.0-fall+depth,0.0,1.0));
   }
-  vec4 texel = sprite(id,st,mip);
+  float level=ground ? clamp(log2(max(0.01,32.*max(length(dFdx(uv)),length(dFdy(uv))))),0.,4.) : mip;
+  vec4 texel = sprite(id,st,level);
   // Cutouts also occur on modded grilles, vines and other non-foliage models.
   // Discard before the pick pass so a hole never receives a tap or writes depth.
   if (texel.a == 0.0 || ((face == 3u || leaves) && texel.a < 0.42)) discard;
@@ -121,6 +143,7 @@ void main() {
   vec3 rgb = texel.rgb*max(sunlight,fire*vec3(1.0,0.8,0.6))/256.0;
   float bounce = max(0.0,86.0/255.0-dot(rgb,vec3(0.25,0.5,0.25)))*light/256.0;
   rgb += bounce*vec3(0.16667,0.2,0.25)+vec3(lamp,lamp*0.5,sky.x*0.2)/255.0;
+  if(ground)rgb=mix(rgb,haze,smoothstep(0.48,0.97,1.0/(gl_FragCoord.w*farPlane)));
   color = vec4(rgb,1.0);
 }`;
 
@@ -148,7 +171,7 @@ void main() {
     gl.enable(gl.DEPTH_TEST);
     gl.clearColor(16/255,28/255,33/255,1);
     const uniforms = {};
-    for (const name of ['pixel','offset','grid','altitude','relief','sun','sky','mip','heading','aim','picking'])
+    for (const name of ['pixel','offset','grid','altitude','relief','sun','sky','mip','heading','aim','picking','camera','ground','farPlane','haze','geometry'])
       uniforms[name] = gl.getUniformLocation(program,name);
     for (let i=0; i<3; i++) {
       gl.enableVertexAttribArray(i);
@@ -158,6 +181,12 @@ void main() {
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAX_LEVEL,5);
+    gl.uniform1i(uniforms.geometry,1);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+    gl.activeTexture(gl.TEXTURE0);
     const buffer = new Uint16Array(batch*words);
     const target=gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER,target);
@@ -210,7 +239,7 @@ void main() {
       const cell=data[i];
       if (cell>=area || cell<last || signed(data[i+1])<signed(data[i+2])) throw new Error('Tramo inválido.');
       if (cell!==last) start[cell]=i;
-      floor[cell]=signed(data[i+1]);
+      floor[cell]=signed(data[i+1])-((data[i+6]&64)?1:0);
       last=cell;
     }
     runs.set(data,{start,floor});
@@ -258,7 +287,8 @@ void main() {
     signal?.throwIfAborted();
     const {canvas, gl, uniforms:u, buffer, contacts} = state;
     const {w,h,x,z,zoom,mode,layer,pick} = params;
-    const relief = mode==='3d';
+    const ground=mode==='ground', relief=ground||mode==='3d';
+    const far=params.far??104;
     if (!(w>0 && h>0 && w<=4096 && h<=4096 && w*h<=4000000 && zoom>0))
       throw new RangeError('Tamaño de mapa inválido.');
     const grid=tiles[0]?.step || 1;
@@ -273,7 +303,38 @@ void main() {
     const raw=center ? signed(center[((cz&127)*128+(cx&127))*5]) : empty;
     const cave=Number.isFinite(params.y) || /@-?\d+$/.test(layer);
     const fallback=cave ? params.y ?? Number(layer.split('@').pop()) : 70;
-    const altitude=params.focusY ?? (raw===empty ? fallback : raw);
+    const centerFlags=center?.[((cz&127)*128+(cx&127))*5+4]||0;
+    const terrain=raw===empty?fallback:raw-((centerFlags&64)?(centerFlags&16?2:1):(centerFlags&128)?.5:0);
+    const at=((cz&127)*128+(cx&127));
+    const floor=ground && center && runs.get(center)?.start[at]?runs.get(center).floor[at]:terrain;
+    const altitude=ground?Math.max(floor+.2,params.eyeY??floor+1.62):params.focusY??terrain;
+    // Pick an open line of sight by measuring the skyline in a cone.
+    // All samples are taken from sectors already loaded for this frame.
+    if (ground && center && grid===1) {
+      const heights=[];
+      for(let i=0;i<32;i++){
+        const a=i*Math.PI/16;
+        let slope=-1,samples=0;
+        for(let d=1;d<=40;d+=d<8?1:3){
+          const ix=Math.floor(x-Math.sin(a)*d),iz=Math.floor(z-Math.cos(a)*d);
+          const data=blocks.get(key(ix>>7,iz>>7));
+          if(!data)break;
+          const cell=(iz&127)*128+(ix&127);
+          const h=signed(data[cell*5]);
+          if(h===empty)continue;
+          const value=h-((data[cell*5+4]&64)?1:0);
+          slope=Math.max(slope,(value-altitude)/d);
+          samples++;
+        }
+        heights.push(samples?Math.atan(slope)+(samples<4?.6:0):2);
+      }
+      let best=Infinity;
+      for(let i=0;i<32;i++){
+        let score=0;
+        for(let j=-3;j<=3;j++)score+=heights[(i+j+32)%32]*(4-Math.abs(j));
+        if(score<best){best=score;canvas.openHeading=i*Math.PI/16-Math.PI/4;}
+      }
+    }else canvas.openHeading=null;
     const sun=lighting(sky || {},layer,cave);
     const dx=x-cx*grid, dz=z-cz*grid;
     const angle=Math.PI/4+(params.angle || 0);
@@ -287,7 +348,18 @@ void main() {
     gl.viewport(0,0,pick?1:w,pick?1:h);
     gl.clearColor(pick?0:16/255,pick?0:28/255,pick?0:33/255,1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const haze=ground && !cave && window.krakenSky?.(gl,params,sky,sun);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.uniform1i(u.ground,ground?1:0);
+    gl.uniform1f(u.farPlane,far);
+    gl.uniform3fv(u.haze,haze||[.063,.11,.13]);
+    const lens=1/Math.tan((params.fov??1.25)/2);
+    gl.uniform4f(u.camera,lens*h/w,lens,Math.cos(params.pitch||0),Math.sin(params.pitch||0));
     if (state.image!==atlas) {
+      gl.activeTexture(gl.TEXTURE1);
+      const geometry=atlas.models?.vertices??new Float32Array(4096);
+      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA32F,1024,geometry.length/4096,0,gl.RGBA,gl.FLOAT,geometry);
+      gl.activeTexture(gl.TEXTURE0);
       gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,atlas);
       gl.generateMipmap(gl.TEXTURE_2D);
       state.image=atlas;
@@ -307,8 +379,8 @@ void main() {
 
     // Orbit geometry includes both sides of every exposed edge. During a spin
     // only the heading uniform changes. Limit retained GPU buffers to 10 MiB.
-    const orbit=relief && params.rotating && !pick && (!cave || params.focusY!=null);
-    const identity=[layer,x,z,altitude,grid,w,h,zoom,Math.floor((sky?.dayTime||0)/300),
+    const orbit=ground || relief && params.rotating && !pick && (!cave || params.focusY!=null);
+    const identity=[layer,mode,x,z,altitude,grid,w,h,ground?far:zoom,Math.floor((sky?.dayTime||0)/300),
       sky?.rain,sky?.thunder].join('/');
     const mesh=state.geometry;
     const reuse=orbit && mesh?.ready && mesh.identity===identity && mesh.blocks.size===blocks.size &&
@@ -348,6 +420,23 @@ void main() {
       if (++count===batch) flush();
     }
 
+    const shapes=atlas.models;
+    // Model vertices use the JSON block-local origin. A single texture buffer
+    // supplies positions and UVs to both the visible and the picking shader.
+    function model(id,bx,bz,high,flags,light) {
+      if (grid!==1 || !relief) return false;
+      const shape=shapes?.models.get(id);
+      if (!shape) return false;
+      const distance=ground?Math.hypot(bx-dx,bz-dz):0;
+      if ((ground && distance>48 || !ground && zoom<3) && shape.faces.length>8) return false;
+      for (const f of shape.faces) {
+        const shade=f.side==='up'?1:f.side==='down'?.55:
+          shape.kind==='cross'||shape.kind==='planes'?.94:
+          f.side==='north'||f.side==='south'?.82:.71;
+        quad(bx,bz,high,0,f.tex,0,flags&15,light*shade,16384|f.index);
+      }
+      return true;
+    }
     const border=Math.max(1,Math.floor(32/grid));
     const halo=new Float32Array(pitch*130), base=new Float32Array(halo.length);
     const span=pick ? 1/zoom : w/(2*zoom);
@@ -364,6 +453,7 @@ void main() {
         const drop=extend && neighbor!==empty ? Math.max(minDrop,y-neighbor) : minDrop;
         if (drop<=0) continue;
         const alongZ=Math.abs(dir)===pitch;
+        if(!(flags&32) && !lower && (atlas.models?.rims.has(east)||atlas.models?.rims.has(south)))lower=atlas.models.dirt;
         quad(bx,bz,y,drop,alongZ?south:east,alongZ?2:1,flags,light,lower|(dir<0?32768:0));
       }
     }
@@ -408,7 +498,7 @@ void main() {
           }
           const bottom=verticalCenter+edge+drop*Math.sqrt(2/3);
           if (orbit) {
-            const range=cone+Math.SQRT2*(Math.abs(y-altitude)+drop+2)+edge;
+            const range=ground?far+2:cone+Math.SQRT2*(Math.abs(y-altitude)+drop+2)+edge;
             if (rx*rx+rz*rz>range*range) continue;
           } else if (top>sy+vertical || bottom<sy-vertical) continue;
           if (Math.abs(side)<=screenW+edge && top<=screenH && bottom>=-screenH) visible=true;
@@ -428,18 +518,54 @@ void main() {
               const high=signed(data[k+1]),low=signed(data[k+2]),shape=data[k+6];
               const last=data[k+7]!==at;
               const level=k===first ? light : Math.max(32,light*.68);
+              let topTexture=data[k+3],eastTexture=data[k+4],southTexture=data[k+5];
+              if (shapes?.grass.has(topTexture) && k>first && signed(data[k-5])===high+1 && !(data[k-1]&96)){
+                topTexture=eastTexture=southTexture=shapes.dirt;
+              }
+              const kind=shapes?.models.get(topTexture)?.kind;
+              if(last && shapes && ((shape&64) || (kind && kind!=='cube' && !(shape&32)))){
+                // The last surface sample under a canopy can itself be a
+                // cutout. Give it a backing surface instead of seeing sky.
+                const planted=(shape&64) || kind==='cross';
+                const soil=planted?shapes.turf:shapes.dirt;
+                const side=planted?shapes.edge:shapes.dirt;
+                quad(bx,bz,low-1,0,soil||shapes.dirt,0,0,level*.8);
+                if(relief)walls(bx,bz,pos,low-1,0,side||shapes.dirt,side||shapes.dirt,0,level*.8);
+              }
+              if (model(topTexture,bx,bz,high,shape,level)) {
+                if(high>low && !(shape&64)){
+                  if(shape&32)for(let y=high-1;y>=low;y--)quad(bx,bz,y,0,topTexture,0,shape,level);
+                  walls(bx,bz,pos,high-1,high-low,eastTexture,southTexture,shape,level,0,false);
+                }
+                if(last && kind==='cube' && !(shape&32))walls(bx,bz,pos,low-1,0,eastTexture,southTexture,shape,level);
+                continue;
+              }
               if (shape&64) {
                 quad(bx,bz,low-1,0,data[k+3],3,shape|(high>low?16:0),level);
               } else {
-                quad(bx,bz,high,0,data[k+3],0,shape,level);
-                if (relief) walls(bx,bz,pos,high,high-low+1,data[k+4],data[k+5],shape,level,0,last && !(shape&32));
+                quad(bx,bz,high,0,topTexture,0,shape,level);
+                if(ground && !last)quad(bx,bz,low-1,0,shapes?.grass.has(topTexture)?shapes.dirt:topTexture,0,shape,level*.55);
+                if (relief) walls(bx,bz,pos,high,high-low+1,eastTexture,southTexture,shape,level,0,last && !(shape&32));
               }
             }
             continue;
           }
           const topId=data[src+1],east=data[src+2],south=data[src+3];
-          if (plant && grid===1) quad(bx,bz,y,0,topId,3,flags,light);
-          quad(bx,bz,y,0,plant?east:topId,0,flags,plant?light-14:light,0,
+          const detailed=model(topId,bx,bz,plant?y+1:signed(data[src]),flags,light);
+          if(detailed&&!plant&&!leaves){
+            // If only the uppermost cell has explicit geometry the cliff
+            // below it must not be stretched through the cell itself.
+            const under=signed(data[src])-1;
+            const partial=shapes.models.get(topId).kind!=='cube';
+            let soil=data.support?.[at*2]||shapes.dirt;
+            let side=data.support?.[at*2+1]||soil;
+            if(shapes.grass.has(soil) && ['boxes','mixed'].includes(shapes.models.get(topId).kind))soil=side=shapes.dirt;
+            if(partial)quad(bx,bz,under,0,soil,0,0,light*.73);
+            walls(bx,bz,pos,under,0,partial?side:east,partial?side:south,0,light*.8);
+            continue;
+          }
+          if (!detailed && plant && grid===1) quad(bx,bz,y,0,topId,3,flags,light);
+          if(!detailed||plant)quad(bx,bz,y,0,plant?(data.support?.[at*2]||east):topId,0,flags,plant?light-14:light,0,
             contact(west),contact(eastRise),contact(north),contact(southRise));
           if (leaves && grid===1) {
             const thick=Math.max(1,(flags>>8)&63), wood=(flags&16)!==0;
@@ -461,7 +587,8 @@ void main() {
             if (wood && y-floor>thick) walls(bx,bz,pos,y-thick,y-floor-thick,south,south,0,light*.8,0,false);
             walls(bx,bz,pos,y,thick,topId,topId,flags,light,0,false);
           } else if (relief) {
-            walls(bx,bz,pos,y,0,plant?south:leaves?topId:east,leaves?topId:south,flags,light,leaves?south:0);
+            const side=plant?(data.support?.[at*2+1]||south):south;
+            walls(bx,bz,pos,y,0,plant?side:leaves?topId:east,leaves?topId:side,flags,light,leaves?south:0);
           }
         }
       }
