@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="es-AR">
+<head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src blob: data:; connect-src 'self' https://raw.githubusercontent.com https://*.app.lhr.life; base-uri 'none'; form-action 'none'">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101c21">
+  <meta name="referrer" content="no-referrer">
+  <title>Kraken · Mapa del mundo</title>
+  <link rel="stylesheet" href="map.css">
+  <script defer src="gpu.js"></script><script defer src="mobile.js"></script><script defer src="map.js"></script>
+</head>
+<body>
+  <main id="atlas" data-mode="3d">
+    <div id="terrain" tabindex="0" role="region" aria-label="Mapa del mundo" aria-describedby="help"></div>
+    <p id="help" class="sr">Arrastrá para moverte. Separá o juntá dos dedos para cambiar el zoom. Con teclado, usá las flechas, más, menos e Inicio.</p>
+    <header class="panel">
+      <h1 aria-label="Kraken">
+        <svg class="mark" viewBox="0 0 22 20" aria-hidden="true">
+          <path fill="currentColor" d="M7 0h8v2h3v3h2v7h2v6h-4v-2h2v-3h-3v5h-2v2h-3v-2h2v-5h-2v3h-2v-3H8v5h2v2H7v-2H5v-5H2v3h2v2H0v-6h2V5h2V2h3z"/>
+          <path fill="#101c21" d="M4 6h2v1h3v4H6v-1H4zm14 0h-2v1h-3v4h3v-1h2z"/>
+        </svg>
+        <svg class="word" viewBox="0 0 35 7" fill="currentColor" aria-hidden="true">
+          <path d="M0 0h1v3h1V2h1V1h1V0h1v2H4v1H3v1h1v1h1v2H4V6H3V5H2V4H1v3H0zM6 2h1v1h1V2h3v1H8v1H7v3H6zM13 2h3v1h1v4h-5V4h4V3h-3zM13 5v1h3V5zM18 0h1v4h1V3h1V2h2v1h-1v1h-1v1h1v1h1v1h-2V6h-1V5h-1v2h-1zM25 2h3v1h1v2h-4v1h4v1h-4V6h-1V3h1zM25 3v1h3V3zM30 2h4v1h1v4h-1V3h-3v4h-1z" fill-rule="evenodd"/>
+        </svg>
+      </h1>
+      <div id="world" hidden>
+        <span id="worldName"></span>
+        <svg class="arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        <select id="layers" aria-label="Dimensión"></select>
+      </div>
+    </header>
+    <section id="tools" aria-label="Controles del mapa" hidden>
+      <div class="compass" aria-label="Norte" role="img">
+        <span>N</span>
+        <svg viewBox="0 0 36 36" aria-hidden="true"><path fill="#9aebc9" d="M18 1 25 18 18 15 11 18Z"/><path fill="#d8e7e1" d="M18 34 11 18 18 21 25 18Z"/></svg>
+      </div>
+      <div id="readout">
+        <div id="sky"></div>
+        <div id="coords"></div>
+        <div class="scale"><i></i><span></span></div>
+      </div>
+      <div class="switch panel" role="group" aria-label="Vista">
+        <button id="flat" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2zM9 3v16m6-14v16"/></svg>Plano</button>
+        <button id="relief" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5v10l-9 5-9-5V7zm0 20V12L3 7m9 5 9-5"/></svg>Relieve</button>
+      </div>
+      <div class="actions">
+        <div class="panel">
+          <button id="hd" aria-label="Alta definición" title="Alta definición" aria-pressed="true">HD</button>
+          <button id="closer" title="Acercar" aria-label="Acercar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16M12 4v16"/></svg></button>
+          <button id="farther" title="Alejar" aria-label="Alejar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16"/></svg></button>
+        </div>
+        <div class="panel">
+          <button id="fit" title="Ver todo el mundo" aria-label="Ver todo el mundo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5"/><path d="m7 14 4-5 3 4 1-1 2 2"/></svg></button>
+          <button id="home" title="Volver al centro" aria-label="Volver al centro"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.5"/><circle fill="currentColor" cx="12" cy="12" r="1.6"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></svg></button>
+        </div>
+      </div>
+    </section>
+    <div id="notice" role="status" hidden><span id="message"></span></div>
+    <noscript>Activá JavaScript para explorar el mapa.</noscript>
+  </main>
+</body>
+</html>

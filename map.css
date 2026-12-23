@@ -1,0 +1,89 @@
+:root {
+  color-scheme:dark;
+  --deep:#101c21;
+  --panel:rgba(14,29,33,.95);
+  --mint:#9aebc9;
+  --line:#395051;
+  --white:#eef8f5;
+  --pad:clamp(12px, 2.5vw, 28px);
+  --top:calc(var(--pad) + env(safe-area-inset-top));
+  --left:calc(var(--pad) + env(safe-area-inset-left));
+  --right:calc(var(--pad) + env(safe-area-inset-right));
+  --bottom:calc(var(--pad) + env(safe-area-inset-bottom));
+  font:500 15px/1.35 "Segoe UI", system-ui, sans-serif;
+  color:var(--white);
+  background:var(--deep);
+}
+* {box-sizing:border-box}
+[hidden] {display:none!important}
+body {margin:0;overscroll-behavior:none}
+#atlas {position:fixed;inset:0;overflow:hidden;user-select:none;-webkit-user-select:none}
+#terrain {position:absolute;inset:0;overflow:hidden;touch-action:none;cursor:grab}
+#terrain:active {cursor:grabbing}
+#terrain:focus-visible {outline:3px solid var(--mint);outline-offset:-3px}
+#terrain img {position:absolute;left:50%;top:50%;pointer-events:none;will-change:transform;transform-origin:center;image-rendering:auto}
+.sr {position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden}
+.panel, #readout, #notice, .compass {
+  background:var(--panel);
+  box-shadow:0 2px 0 #06141770,0 4px 15px #00161c30,inset 0 1px #ffffff0f;
+  border:1px solid #c2ead92d;
+  border-radius:12px;
+}
+button, select {color:inherit;font:inherit;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+button {display:flex;align-items:center;justify-content:center;min-height:46px;min-width:46px;border:none;padding:0;background:transparent;border-radius:9px}
+button:focus-visible, #world:focus-within {outline:3px solid var(--mint);outline-offset:2px}
+button:active {background:#2d4947}
+button:disabled {opacity:.4;cursor:default}
+button svg, .arrow {width:23px;height:23px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+header {position:absolute;top:var(--top);left:var(--left);max-width:calc(100% - var(--left) - var(--right) - 58px);display:flex;align-items:center;min-height:48px}
+h1 {display:flex;align-items:center;gap:9px;margin:0;padding:0 14px;line-height:1}
+.mark {color:var(--mint);width:28px;height:26px}
+.word {width:85px;height:17px}
+#world {position:relative;display:flex;align-items:center;gap:6px;min-height:46px;padding:0 13px;min-width:0}
+#world::before {position:absolute;left:0;width:1px;height:23px;background:var(--line);content:""}
+#worldName {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#world .arrow {height:16px;width:16px;flex:none}
+#world:has(select:disabled) .arrow {display:none}
+#layers {position:absolute;inset:0;opacity:0;width:100%;height:100%;font-size:16px}
+.compass {position:absolute;right:var(--right);top:var(--top);border-radius:50%;width:48px;height:48px;display:grid;place-items:center;pointer-events:none}
+.compass span {position:absolute;top:2px;font-size:10px;font-weight:750}
+.compass svg {margin-top:10px;width:30px;height:30px}
+[data-mode="3d"] .compass svg {transform:rotate(60deg);margin:0}
+[data-mode="3d"] .compass span {top:3px;right:6px}
+.switch {position:absolute;display:flex;bottom:var(--bottom);left:var(--left);padding:3px}
+.switch button {min-height:44px;font-size:14px;font-weight:650;gap:7px;padding:0 14px}
+.switch svg {width:19px;height:19px}
+#hd[aria-pressed=true], .switch [aria-pressed=true] {background:var(--mint);color:var(--deep)}
+.actions {position:absolute;bottom:var(--bottom);right:var(--right);display:grid;gap:10px}
+.actions .panel {padding:1px}
+.actions button+button {position:relative}
+.actions button+button::before {content:"";height:1px;width:65%;position:absolute;top:0;background:var(--line)}
+.actions #home {color:var(--mint)}
+#readout {position:absolute;bottom:calc(var(--bottom) + 62px);left:var(--left);pointer-events:none;padding:7px 11px;font-size:12px;font-variant-numeric:tabular-nums;border-radius:8px}
+#sky {color:var(--mint);margin-bottom:4px;font-weight:600}
+#coords {word-spacing:2px}
+.scale {display:flex;align-items:center;gap:7px;margin-top:3px;color:var(--mint)}
+.scale i {width:50px;height:6px;border:solid currentColor;border-width:0 1px 2px}
+#notice, noscript {position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);text-align:center;width:max-content;max-width:min(76%,350px);padding:15px 20px;pointer-events:none}
+#notice {display:flex;align-items:center;gap:10px}
+#notice.working::before {content:"";flex:none;border:2px solid var(--line);border-top-color:var(--mint);border-radius:50%;height:13px;width:13px;animation:spin 1s linear infinite}
+@keyframes spin {to{transform:rotate(360deg)}}
+.has-map #notice {top:calc(var(--top) + 58px);transform:translateX(-50%);font-size:13px;padding:9px 13px;max-width:min(72%,380px)}
+@media (hover:hover) {button:not([aria-pressed=true]):not(:disabled):hover {background:#2d4947}}
+@media (max-width:420px) {
+  h1 {gap:7px;padding:0 10px}
+  .word {width:70px;height:14px}
+  .mark {width:24px;height:22px}
+  #world {font-size:14px;padding:0 10px}
+  .switch button {padding:0 11px}
+}
+@media (max-width:340px) {
+  .switch button {padding:0 8px}
+  header:has(#world:not([hidden])) .word {display:none}
+}
+@media (max-height:380px) and (min-width:500px) {
+  .actions {display:flex}
+  .actions .panel {display:flex}
+  .actions button+button::before {width:1px;height:65%;left:0;top:18%}
+}
+@media (prefers-reduced-motion:reduce) {#notice.working::before {animation:none}}
