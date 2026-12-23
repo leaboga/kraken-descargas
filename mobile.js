@@ -26,7 +26,11 @@
         lastAddress=Date.now();
       }
       const now=json(await read(endpoint+'/sky.bin','clock',timeout.signal));
-      if(Math.abs(Date.now()-now.ts)<120000)clock={...now,received:Date.now()};
+      if(Math.abs(Date.now()-now.ts)<120000){
+        const changed=!clock || clock.live!==now.live || clock.rain!==now.rain || clock.thunder!==now.thunder;
+        clock={...now,received:Date.now()};
+        if(changed)window.dispatchEvent(new Event('kraken-clock'));
+      }
     }catch{lastAddress=0;}
     finally{clearTimeout(timer);updating=false;}
   }
@@ -50,7 +54,7 @@
         info=next;lastMap=Date.now();
       }catch(e){if(!info)throw e;}
     }
-    if(location.protocol==='https:')syncClock();
+    if(location.protocol==='https:' && (!clock||Date.now()-clock.received>9000))syncClock();
     return sky();
   }
   async function tile(file,signal){

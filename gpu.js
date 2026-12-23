@@ -34,7 +34,7 @@ void main() {
     // Screen-facing cutout. Its root sits on the middle of the supporting block.
     if (relief) p += vec2(u,1.0-u)*grid;
     else p += uv*grid;
-    y += (1.0-v)*grid;
+    y += (1.0-v)*grid*((surface.y & 16u)!=0u ? 2.0 : 1.0);
     shade -= 30.0*v;
   } else {
     bool south = face == 2;
@@ -88,7 +88,13 @@ void main() {
     st.y = fract(st.y);
     light = max(shade*0.66667,shade-min(28.0,depth*4.0)-44.0*clamp(1.0-fall+depth,0.0,1.0));
   }
+  // Leaves have two offset layers so that cutouts reveal a darker canopy.
   vec4 texel = sprite(id,st,mip);
+  if (leaves) {
+    vec4 inner=sprite(id,fract(vec2(1.0-st.y,st.x)+vec2(.17,.31)),mip);
+    vec3 depthColor=mix(sprite(id,vec2(.5),5.).rgb*.57,inner.rgb*.77,inner.a);
+    texel=vec4(mix(depthColor,texel.rgb,texel.a),1.);
+  }
   if (face == 3u && texel.a < 0.42) discard;
   if (texel.a < 0.99 && face != 3u) {
     // The height field has no hidden voxels. Fill canopy gaps with a darker
@@ -190,7 +196,7 @@ void main() {
           const h = signed(data[src]);
           if (h===empty) continue;
           const flags = data[src+4];
-          halo[at] = h - ((flags&64) ? 1 : (flags&128) ? 0.5 : 0);
+          halo[at] = h - ((flags&64) ? ((flags&16)?2:1) : (flags&128) ? 0.5 : 0);
         }
       }
     }
@@ -307,8 +313,36 @@ void main() {
           quad(bx,bz,y,0,plant?east:top,0,flags,plant?light-14:light,0,
                contact(west),contact(e-y),contact(north),contact(s-y));
           if (!relief) continue;
-          if (eastDrop>0) quad(bx,bz,y,eastDrop,plant?south:east,1,flags,light,leaves?south:0,0,0,0,0);
-          if (southDrop>0) quad(bx,bz,y,southDrop,leaves?east:south,2,flags,light,leaves?south:0,0,0,0,0);
+          if (leaves && grid===1) {
+            const thick=Math.max(1,flags>>8), wood=(flags&16)!==0;
+            // Use measured crown depth and interpolate only the hidden floor.
+            let sum=0,weights=0;
+            for(const delta of [-1,1,-pitch,pitch]){
+              for(let r=1;r<=10;r++){
+                const a=pos+r*delta;
+                if(a<0 || a>=halo.length || halo[a]===empty)break;
+                const level=halo[a];
+                if(level>y-thick-1 || y-level>32)continue;
+                sum+=level/r;weights+=1/r;break;
+              }
+            }
+            const floor=weights?Math.round(sum/weights):y-thick;
+            const below=Math.max(thick,y-floor);
+            if(below>thick){
+              quad(bx,bz,floor,0,east,0,0,light*.63,0,0,0,0,0);
+              if(floor>e && e!==empty)quad(bx,bz,floor,floor-e,east,1,0,light*.63,0,0,0,0,0);
+              if(floor>s && s!==empty)quad(bx,bz,floor,floor-s,east,2,0,light*.63,0,0,0,0,0);
+              if(wood){
+                quad(bx,bz,y-thick,below-thick,south,1,0,light*.8,0,0,0,0,0);
+                quad(bx,bz,y-thick,below-thick,south,2,0,light*.8,0,0,0,0,0);
+              }
+            }
+            quad(bx,bz,y,thick,top,1,flags,light,0,0,0,0,0);
+            quad(bx,bz,y,thick,top,2,flags,light,0,0,0,0,0);
+            continue;
+          }
+          if (eastDrop>0) quad(bx,bz,y,eastDrop,plant?south:leaves?top:east,1,flags,light,leaves?south:0,0,0,0,0);
+          if (southDrop>0) quad(bx,bz,y,southDrop,leaves?top:south,2,flags,light,leaves?south:0,0,0,0,0);
         }
       }
       // Let the browser process pan/zoom events while a large view is being built.

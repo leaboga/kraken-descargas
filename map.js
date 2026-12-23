@@ -26,6 +26,7 @@
   const camera = { x: 0, z: 0, zoom: 14, mode: '3d' };
   const pointers = new Map();
   let layers = [], layer, frame, viewport;
+  let clockPending=false;
   let timer, drawing, busy = false, retryAt = 0, metadataAt = 0, revision = 0;
 
   let hd = !location.hostname.endsWith('.lhr.life'), updated;
@@ -215,10 +216,15 @@
       clearTimeout(spinner);
       clearTimeout(timeout);
       busy = false;
-      schedule(version === revision ? delay : 100);
+      schedule(version === revision && !clockPending ? delay : 100);
+      clockPending=false;
     }
   }
 
+  window.addEventListener('kraken-clock',()=>{
+    metadataAt=0;
+    if(!busy) schedule(0); else clockPending=true;
+  });
   function mode(value) {
     if (camera.mode === value) return;
     atlas.dataset.mode = camera.mode = value;
