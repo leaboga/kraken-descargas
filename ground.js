@@ -173,9 +173,12 @@
       const stride=speed/Math.max(1,Math.hypot(f,r));
       camera.x+=(r*c-f*s)*stride;
       camera.z+=(-r*s-f*c)*stride;
-      if (v && lastY!=null) eyeY=clamp((eyeY??lastY)+v*speed*1.42,-2047,2048);
+      if (v && (eyeY??lastY)!=null) {
+        landing=false;
+        eyeY=clamp((eyeY??lastY)+v*speed*1.42,-2047,2048);
+      }
       gaze(yaw*dt*1.8,tilt*dt*1.38);
-      redraw();
+      redraw(false,!!(v || f || r));
     }
     function tick(now) {
       if (!held.size || !active()) return;
@@ -206,8 +209,7 @@
     function resetHeight() {
       landing=false;
       seekHeading=false;
-      eyeY=null;
-      pitch=-10*rad;
+      eyeY=lastY=null;
       redraw(true);
     }
     function level() {
@@ -266,8 +268,12 @@
     control(elevation,1,3,'lower','Bajar (Q)','m5 5 7 7 7-7m-14 7 7 7 7-7');
     controls.addEventListener('contextmenu',e=>e.preventDefault());
     window.addEventListener('keydown',e=>{
-      if (!active() || e.ctrlKey || e.altKey || e.metaKey ||
-          e.target.closest?.('input,select,textarea,[contenteditable]')) return;
+      if (!active() || e.ctrlKey || e.altKey || e.metaKey) return;
+      // After using the height slider, WASD and fine elevation must still
+      // work. Leave native range navigation (arrows, page keys) untouched.
+      if (e.target.id==='band') {
+        if (!/^Key[WASDQE]$/.test(e.code) && e.code!=='Escape') return;
+      } else if (e.target.closest?.('input,select,textarea,[contenteditable]')) return;
       if (e.code==='Escape') {exit();return;}
       if (e.code==='Space' && e.target.tagName!=='BUTTON') {
         e.preventDefault();
@@ -289,7 +295,13 @@
     return {
       stop,reset,
       snapshot() {
-        return {pitch,eyeY,lastY,lens};
+        return {pitch,eyeY,lastY,lens,landing};
+      },
+      setHeight(y) {
+        // No stop() here: the same held touch/key can cross any number of bands.
+        landing=false;
+        seekHeading=false;
+        eyeY=lastY=y;
       },
       travel(y) {
         stop();
@@ -303,12 +315,11 @@
       restore(saved) {
         stop();
         seekHeading=false;
-        landing=false;
-        ({pitch,eyeY,lastY,lens}=saved);
+        ({pitch,eyeY,lastY,lens,landing}=saved);
       },
       toggle(enabled) {
-        reset();
-        seekHeading=enabled && firstEntry && camera.angle===0;
+        stop();
+        seekHeading=enabled && firstEntry && camera.angle===0 && eyeY==null;
         if (enabled) firstEntry=false;
         controls.hidden=!enabled;
         if (enabled) terrain.focus({preventScroll:true});
@@ -328,15 +339,18 @@
         camera.angle=heading;
         return true;
       },
-      update(y,requested,landed) {
-        if(landing && landed){eyeY=y;landing=false;}
-        lastY=y;
-        if (requested!=null && requested===eyeY) eyeY=y;
+      update(y,p) {
+        // Resolve the initial ground height once. A late renderer result
+        // must never drag a moving spectator back to a previous altitude.
+        if (p.eyeY!==eyeY || !!p.landing!==landing || !Number.isFinite(y)) return;
+        if (eyeY==null) eyeY=y;
+        landing=false;
+        lastY=eyeY;
       },
       configure(p) {
         Object.assign(p,{pitch,eyeY,landing,fov:2*Math.atan(lens),far:104});
       },
-      get height() {return lastY;},
+      get height() {return eyeY??lastY;},
       get min() {return lens>=1.38;},
       get max() {return lens<=.25;}
     };

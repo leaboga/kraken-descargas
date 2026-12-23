@@ -88,7 +88,8 @@
       }
       models.set(+id,model);
     }
-    return {vertices,models,turf:payload.turf,edge:payload.edge,dirt:payload.dirt,grass:new Set(payload.grass),rims:new Set(payload.rims)};
+    return {vertices,models,snow:payload.snow,snowBlock:payload.snowBlock,snowSlab:payload.snowSlab,
+      powderSnow:payload.powderSnow,snowEdge:payload.snowEdge,turf:payload.turf,edge:payload.edge,dirt:payload.dirt,grass:new Set(payload.grass),rims:new Set(payload.rims)};
   }
   async function manifest(signal){
     if(!info||Date.now()-lastMap>120000){
@@ -134,11 +135,13 @@
       if(support){
         if(support.length%3 || support.length>49152)throw new Error('Soportes inválidos');
         const table=new Uint16Array(32768);
+        const snow=new Uint8Array(16384);
         for(let i=0;i<support.length;i+=3){
           table[support[i]*2]=support[i+1];
-          table[support[i]*2+1]=support[i+2];
+          table[support[i]*2+1]=support[i+2]&4095;
+          snow[support[i]]=support[i+2]>>>12;
         }
-        data.support=table;
+        data.support=table;data.snow=snow;
       }
       if(data.length<81920 || (data.length-81920)%7)throw new Error('Sector incompleto');
       if(cache.size>=capacity)cache.delete(cache.keys().next().value);
@@ -326,12 +329,15 @@
     active={index,p};
     if(!index || !list.length)window.krakenEmpty(!list.length);
     const needed=new Set(list.map(n=>n.file));
+    const exterior=index && p.mode==='ground' && info.files[[p.layer.split('@')[0],1,Math.floor(p.x/128),Math.floor(p.z/128)].join('/')];
+    if(exterior)needed.add(exterior);
     // Keep downloads useful to this camera. A large pan or dimension change
     // must not sit behind stale requests from a previous view.
     for (const [file,job] of pending) if (!needed.has(file)) {
       job.controller.abort();
       pending.delete(file);
     }
+    const surface=exterior?tile(exterior).then(data=>{p.exterior=data;}).catch(()=>{}):Promise.resolve();
     let cursor=0;
     const downloads=Promise.all(Array.from({length:Math.min(list.length,6)},async()=>{
       while(cursor<list.length){
@@ -359,7 +365,7 @@
         }
       }
     }
-    await ready;
+    await Promise.all([ready,surface]);
     signal.throwIfAborted();
     const result=await window.KrakenGPU(p,sky(),atlas,list,present,signal);
     if (!signal.aborted) prefetch(neighbors);

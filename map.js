@@ -24,6 +24,8 @@
   const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
   const rx = Math.SQRT1_2, ry = Math.sqrt(1 / 6);
   const camera = { x: 0, z: 0, zoom: 14, mode: '3d', angle:0, focusY:null };
+  const dimensionOf=l=>l.dimension??l.id;
+  let exterior, following=false;
   const pointers = new Map();
   let layers = [], layer, frame, viewport;
   let clockPending=false;
@@ -51,8 +53,12 @@
     $('help').textContent+=' Tocá dos veces o hacé doble clic para mover la cámara a un bloque. Z vuelve a la vista anterior.';
   }
   const ground=direct && $('explore') && $('groundControls') && window.KrakenGround?.({
-    camera,exit:()=>mode('3d'),redraw(settled=false) {
+    camera,exit:()=>mode('3d'),redraw(settled=false,moved=false) {
       lastMotion=settled ? -Infinity : performance.now();
+      if (moved && layer && ground.height!=null) {
+        following=true;
+        if (followHeight()) return;
+      }
       changed(settled ? 0 : 1);
     }
   });
@@ -121,8 +127,9 @@
       north.style.cssText='left:50%;top:50%;right:auto;transform:translate(-50%,-50%) translate('+
         17*Math.sin(dir)+'px,'+(-17*Math.cos(dir))+'px)';
     }
-    const y=exploring && ground.height!=null?'   Y '+ground.height.toFixed(1):'';
-    const block=exploring?Math.floor:Math.round;
+    const elevation=ground ? ground.height : null;
+    const y=elevation!=null?'   Y '+elevation.toFixed(1):'';
+    const block=direct?Math.floor:Math.round;
     $('coords').textContent = 'X ' + block(camera.x) + y + '   Z ' + block(camera.z);
     if (exploring) return;
     const unit = 10 ** Math.floor(Math.log10(75 / scale));
@@ -173,7 +180,11 @@
 
   function center(fit) {
     stopOrbit();
-    if (camera.mode==='ground') ground.reset();
+    following=false;
+    if (ground) {
+      ground.reset();
+      if (Number.isFinite(layer.y)) ground.setHeight(layer.y);
+    }
     camera.angle=0;
     camera.focusY=null;
     const { minX, minZ, maxX, maxZ } = layer;
@@ -197,22 +208,45 @@
     terrain.replaceChildren();
     atlas.classList.remove('has-map');
   }
-  function choose(next) {
+  function followHeight() {
+    const y=ground.height;
+    if (camera.mode!=='ground' || !following || y==null || !layer) return false;
+    const dimension=dimensionOf(layer);
+    // The exterior floor can change at every column. Never compare the
+    // spectator against the hill or roof that was under a previous frame.
+    if (!exterior || exterior.dimension!==dimension ||
+        exterior.x!==Math.floor(camera.x) || exterior.z!==Math.floor(camera.z)) return false;
+    following=false;
+    const surface=layers.find(l=>l.id===dimension);
+    const band=layers.find(l=>dimensionOf(l)===dimension && Number.isFinite(l.y) &&
+      y>=l.y-8 && y<l.y+8);
+    const next=exterior.height!=null && y>=exterior.height ? surface : band??surface;
+    if (!next || next.id===layer.id) return false;
+    choose(next,'motion');
+    return true;
+  }
+  function choose(next,reason='slider') {
     if (!next) return;
     const change = next.id !== layer?.id;
-    const reset = !layer || (layer.dimension ?? layer.id)!==(next.dimension ?? next.id);
+    const reset = !layer || dimensionOf(layer)!==dimensionOf(next);
     layer = next;
     select.value = next.id;
     $('worldName').textContent = next.name;
     $('tools').hidden = $('world').hidden = false;
     if (change) {
       stopOrbit();
-      previousView=null;fromGround=false;
-      travel.hidden=true;
-      if (camera.mode==='ground') ground.reset();
+      following=false;
+      if (reset) {
+        previousView=null;
+        fromGround=false;
+        travel.hidden=true;
+        exterior=null;
+      } else if (ground && reason==='slider') {
+        ground.setHeight(Number.isFinite(next.y)?next.y:null);
+      }
       camera.focusY=null;
       if (!frame) notice('Cargando el mundo…');
-      else frame.img.style.opacity = '0.68';
+      else if (reason!=='motion') frame.img.style.opacity = '0.68';
       if (reset) center(false);
       else changed(0);
     }
@@ -224,7 +258,8 @@
   window.addEventListener('kraken-center',({detail})=>{
     if (!layer || !Number.isFinite(detail?.x) || !Number.isFinite(detail.z)) return;
     stopOrbit();
-    if (camera.mode==='ground') ground.reset();
+    following=false;
+    if (ground) ground.setHeight(layer.y??null);
     camera.focusY=null;
     camera.x=detail.x;
     camera.z=detail.z;
@@ -265,6 +300,12 @@
 
   function present(source, params, dpi, version, building, altitude=0) {
     if (layer?.id!==params.layer || camera.mode!==params.mode) return;
+    if (params.mode==='ground') {
+      const y=source.surfaceY;
+      exterior={dimension:dimensionOf(layer),x:Math.floor(params.x),z:Math.floor(params.z),
+        height:Number.isFinite(y) && y!==-32768 ? y : null};
+      if (followHeight()) return;
+    }
     // Start looking toward open terrain, without flashing the obstructed frame.
     if (params.mode==='ground' && ground.orient(params,source.openHeading)) {
       changed(0);
@@ -287,7 +328,7 @@
     img.style.height=exploring?'100%':params.h/dpi+'px';
     if (exploring) {
       img.style.transform='translate3d(-50%,-50%,0)';
-      ground.update(altitude,params.eyeY,params.landing && !building);
+      if (!building || !params.landing) ground.update(altitude,params);
     }
     img.style.opacity='';
     const start=performance.now();
@@ -490,11 +531,15 @@
     },previousView?8500:2100);
   }
   function returnToView() {
-    if (!previousView || !layer || previousView.layer!==layer.id) return;
+    if (!previousView || !layer) return;
+    const destination=layers.find(l=>l.id===previousView.layer);
+    if (!destination || dimensionOf(destination)!==dimensionOf(layer)) return;
     stopOrbit();
     fromGround=false;
+    following=false;
     const saved=previousView;
     previousView=null;
+    if (destination.id!==layer.id) choose(destination,'return');
     mode(saved.camera.mode);
     Object.assign(camera,saved.camera);
     camera.zoom*=viewport.dpi/saved.dpi;
@@ -516,6 +561,7 @@
       return;
     }
     if (traveling) {
+      following=false;
       const overview=fromGround && previousView?.ground;
       if (overview) {
         mode('ground');
@@ -524,21 +570,25 @@
         ground.restore(overview);
       } else {
         previousView={camera:{...camera},layer:layer.id,dpi:viewport.dpi,
-          ground:camera.mode==='ground' ? ground.snapshot() : null};
+          ground:ground ? ground.snapshot() : null};
       }
       camera.x=hit.x;
       camera.z=hit.z;
       camera.focusY=camera.mode==='3d'?hit.y:null;
       if (camera.mode==='ground') ground.travel(overview || hit.distant ? null : hit.y);
-      else camera.zoom=Math.max(camera.zoom,14);
+      else {
+        camera.zoom=Math.max(camera.zoom,14);
+        if (ground) ground.setHeight(hit.distant ? null : hit.y+1.62);
+      }
       changed(0);
-      const block=camera.mode==='ground'?Math.floor:Math.round;
+      const block=Math.floor;
       feedback('Cámara · X '+block(camera.x)+'   Z '+block(camera.z));
       return;
     }
     camera.x=hit.x;
     camera.z=hit.z;
     camera.focusY=hit.y;
+    if (ground) ground.setHeight(hit.y+1.62);
     camera.angle=target.angle;
     if (smooth) beginOrbit();
     else changed(0);
@@ -566,15 +616,12 @@
     fromGround=false;
     if (camera.mode===value || (value==='ground' && !ground)) return;
     stopOrbit();
+    following=false;
     pointers.clear();
     tap=null;
-    camera.focusY=null;
+    if (camera.mode==='ground') camera.focusY=ground.height;
     atlas.dataset.mode = camera.mode = value;
     if (ground) {
-      if(value==='ground'){
-        camera.x=Math.floor(camera.x)+.5;
-        camera.z=Math.floor(camera.z)+.5;
-      }
       ground.toggle(value==='ground');
       $('explore').setAttribute('aria-pressed',value==='ground');
       bar.parentElement.hidden=value==='ground';

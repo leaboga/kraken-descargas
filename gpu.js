@@ -5,7 +5,7 @@
   const VERTEX = `#version 300 es
 precision highp float;
 precision highp int;
-layout(location=0) in ivec4 column;   // relative grid X,Z, twice height and drop
+layout(location=0) in ivec4 column;   // relative grid X,Z, height and drop in eighths
 layout(location=1) in uvec4 surface; // sprite, flags & face, sunlight, lower material
 layout(location=2) in vec4 contact;  // west, east, north, south
 uniform vec2 pixel, offset, heading, aim;
@@ -27,10 +27,10 @@ void main() {
   float u = float(gl_VertexID & 1);
   float v = float(gl_VertexID >> 1);
   vec2 p = vec2(column.xy)*grid-offset;
-  float y = float(column.z)*0.5-altitude;
-  fall = float(column.w)*0.5;
+  float y = float(column.z)*0.125-altitude;
+  fall = float(column.w)*0.125;
   material = uvec3(surface.xy,surface.w & 4095u);
-  shade = float(surface.z);
+  shade = distant ? min(246.,sun.x+sun.y*.9) : float(surface.z);
   uv = vec2(u,v);
   if ((surface.w & 16384u)!=0u) {
     int index=int(surface.w & 16383u);
@@ -41,8 +41,8 @@ void main() {
     uv=vec2(point.w,texelFetch(geometry,address+ivec2(1,0),0).r);
     material.z=0u;
   } else if (face == 0) {
+    if(distant)uv.x*=contact.x;
     p += uv*grid;
-    if(distant)y+=contact[gl_VertexID];
     float ao = distant?0.0:mix(contact.x,contact.y,u) + mix(contact.z,contact.w,v);
     shade = max(shade*0.66667,shade-ao);
   } else if (face == 3) {
@@ -129,7 +129,12 @@ void main() {
     light = max(shade*0.66667,shade-min(28.0,depth*4.0)-44.0*clamp(1.0-fall+depth,0.0,1.0));
   }
   float level=ground ? clamp(log2(max(0.01,32.*max(length(dFdx(uv)),length(dFdy(uv))))),0.,4.) : mip;
-  vec4 texel = sprite(id,st,distant?4.75:level);
+  if(distant){
+    // Keep physical texel scale. Only the silhouette gets coarser.
+    st=fract(uv*grid);
+    level=clamp(level+log2(grid)-.75,0.,4.5);
+  }
+  vec4 texel = sprite(id,st,level);
   // Cutouts also occur on modded grilles, vines and other non-foliage models.
   // Discard before the pick pass so a hole never receives a tap or writes depth.
   if (!distant && (texel.a == 0.0 || ((face == 3u || leaves) && texel.a < 0.42))) discard;
@@ -275,7 +280,7 @@ void main() {
         let src = (j*128+first)*5;
         for (let i=first;i<end;i++,at++,src+=5) {
           const cell=src/5;
-          if (spans?.start[cell]) {
+          if (spans?.start[cell] && !data.snow?.[cell]) {
             halo[at]=signed(data[spans.start[cell]+1]);
             base[at]=spans.floor[cell];
             continue;
@@ -284,84 +289,120 @@ void main() {
           if (h===empty) continue;
           const flags = data[src+4];
           halo[at] = h - ((flags&64) ? ((flags&16)?2:1) : (flags&128) ? 0.5 : 0);
+          if(data.snow?.[cell])halo[at]=h-1+data.snow[cell]/8;
           base[at] = halo[at];
         }
       }
     }
   }
 
-  function bind(gl,handle) {
+  function bind(gl,handle,offset=0) {
     gl.bindBuffer(gl.ARRAY_BUFFER,handle);
-    gl.vertexAttribIPointer(0,4,gl.SHORT,words*2,0);
-    gl.vertexAttribIPointer(1,4,gl.UNSIGNED_SHORT,words*2,8);
-    gl.vertexAttribPointer(2,4,gl.BYTE,false,words*2,16);
+    gl.vertexAttribIPointer(0,4,gl.SHORT,words*2,offset);
+    gl.vertexAttribIPointer(1,4,gl.UNSIGNED_SHORT,words*2,offset+8);
+    gl.vertexAttribPointer(2,4,gl.BYTE,false,words*2,offset+16);
   }
 
-  // Draw contiguous height meshes from the server's existing 4- and 16-block
-  // samples. Shared corner elevations prevent cracks across region boundaries.
-  function drawDistance(state,p,sun){
+  // Horizontal runs share a single textured rectangle. Emit one vertical
+  // face at each change of height, never a diagonal between samples.
+  function distanceMesh(gl,t,local,handle,models){
+    const {data,step}=t;
+    const buffer=new Uint16Array(area*5*words);
+    const contact=new Int8Array(buffer.buffer);
+    const parts=[];
+    let count=0;
+    function height(i,j){
+      const piece=local[4+(j>>7)*3+(i>>7)];
+      if(!piece)return empty;
+      const off=((j&127)*128+(i&127))*5;
+      const y=signed(piece[off]),f=piece[off+4];
+      return y===empty?empty:y-((f&64)?(f&16?2:1):(f&128)?.5:0);
+    }
+    function face(i,j,y,drop,id,dir,flags,base,width=1){
+      const off=count++*words;
+      buffer[off]=i;buffer[off+1]=j;buffer[off+2]=y*8;buffer[off+3]=drop*8;
+      buffer[off+4]=id;buffer[off+5]=(dir<<14)|(flags&15);
+      buffer[off+6]=235;buffer[off+7]=base;
+      contact[off*2+16]=width;
+    }
+    for(let z=0;z<128;z+=32)for(let x=0;x<128;x+=32){
+      const start=count;
+      let low=Infinity,high=-Infinity;
+      for(let j=z;j<z+32;j++){
+        let prev=-1,run=-1;
+        for(let i=x;i<x+32;i++){
+          const src=(j*128+i)*5,y=height(i,j);
+          if(y===empty){prev=-1;continue;}
+          high=Math.max(high,y);low=Math.min(low,y);
+          const flags=data[src+4],top=data[src+1],east=data[src+2],south=data[src+3];
+          const plant=flags&64,leaves=flags&32;
+          const tex=plant?east:top;
+          if(prev===tex && buffer[run*words+2]===(y*8&65535) && !(flags&15)){
+            contact[run*words*2+16]++;
+          }else{
+            run=count;prev=tex;
+            face(i,j,y,0,tex,0,flags,0);
+          }
+          for(let d=0;d<4;d++){
+            const h=height(i+(d===0?1:d===1?-1:0),j+(d===2?1:d===3?-1:0));
+            if(h===empty || y<=h)continue;
+            low=Math.min(low,h);
+            const side=top===models?.snow?(models.snowEdge||models.snowBlock||top):plant?south:leaves?top:d<2?east:south;
+            const below=(models?.rims.has(side)||side===models?.snowEdge)?models.dirt:leaves?east:0;
+            face(i,j,y,y-h,side,d<2?1:2,flags,(d&1?32768:0)|below);
+          }
+        }
+      }
+      if(count>start)parts.push({x:(x+16)*step,z:(z+16)*step,low,high,start,count:count-start});
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER,handle);
+    if(count)gl.bufferData(gl.ARRAY_BUFFER,buffer,gl.STATIC_DRAW,0,count*words);
+    return {local,handle,parts};
+  }
+  async function drawDistance(state,p,sun,altitude,signal){
     const {gl,uniforms:u}=state;
     const pool=state.landscape??=new Map();
     const loaded=new Map(p.distant.map(t=>[[t.step,t.x,t.z].join(),t]));
     for(const [id,entry] of pool)if(!loaded.has(id)){
-      gl.deleteBuffer(entry.handle);
-      pool.delete(id);
+      gl.deleteBuffer(entry.handle);pool.delete(id);
     }
     gl.uniform1i(u.distant,1);
-    const brightness=Math.min(245,sun.ambient+sun.direct*.88);
+    const angle=Math.PI/4+(p.angle||0),c=Math.cos(angle),s=Math.sin(angle);
+    const cp=Math.cos(p.pitch||0),sp=Math.sin(p.pitch||0);
+    const ty=Math.tan((p.fov||1.25)/2),tx=ty*p.w/p.h;
+    const marginX=Math.hypot(1,tx),marginY=Math.hypot(1,ty);
+    let started=performance.now();
     for(const [id,t] of loaded){
-      const {step,x,z,data}=t;
-      const size=step*128;
-      const dx=x*size-p.x, dz=z*size-p.z;
-      const near=step===4 || !p.mediumReady ? 90 : 350;
-      const far=step===4 ? 402 : p.horizon;
+      const {step,x,z}=t, size=step*128;
+      const dx=x*size-p.x,dz=z*size-p.z;
+      const near=step===4||!p.mediumReady?90:350,far=step===4?402:p.horizon;
       if(Math.hypot(Math.max(0,Math.abs(dx+size/2)-size/2),Math.max(0,Math.abs(dz+size/2)-size/2))>far)continue;
       const local=new Array(9);
       for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++)local[4+j*3+i]=loaded.get([step,x+i,z+j].join())?.data;
       let item=pool.get(id);
-      if(!item || item.light!==brightness || local.some((v,i)=>v!==item.local[i])){
-        const handle=item?.handle??gl.createBuffer();
-        const points=new Int16Array(129*129);
-        const buffer=new Uint16Array(area*words),contact=new Int8Array(buffer.buffer);
-        let count=0;
-        for(let j=0;j<=128;j++)for(let i=0;i<=128;i++){
-          let sum=0,samples=0;
-          for(let b=j-1;b<=j;b++)for(let a=i-1;a<=i;a++){
-            const piece=local[4+(b>>7)*3+(a>>7)];
-            if(!piece)continue;
-            const y=signed(piece[((b&127)*128+(a&127))*5]);
-            if(y!==empty){sum+=y;samples++;}
-          }
-          points[j*129+i]=samples?Math.round(sum/samples):empty;
-        }
-        for(let j=0;j<128;j++)for(let i=0;i<128;i++){
-          const src=(j*128+i)*5;
-          if(data[src]===32768 || !data[src+1])continue;
-          const a=j*129+i;
-          const h0=points[a],h1=points[a+1],h2=points[a+129],h3=points[a+130];
-          const mid=Math.round((h0+h1+h2+h3)/4);
-          const off=count++*words;
-          buffer[off]=i;buffer[off+1]=j;buffer[off+2]=mid*2;
-          buffer[off+4]=data[src+4]&64?data[src+2]:data[src+1];
-          buffer[off+5]=data[src+4]&15;
-          const slope=Math.max(-.38,Math.min(.18,((h0+h2-h1-h3)*.13+(h0+h1-h2-h3)*.1)/step));
-          buffer[off+6]=Math.min(255,brightness*(.91+slope));
-          for(let k=0;k<4;k++){
-            const value=points[a+(k&1)+(k>>1)*129];
-            contact[off*2+16+k]=Math.max(-127,Math.min(127,value-mid));
-          }
-        }
-        gl.bindBuffer(gl.ARRAY_BUFFER,handle);
-        gl.bufferData(gl.ARRAY_BUFFER,buffer,gl.STATIC_DRAW,0,count*words);
-        item={local,light:brightness,count,handle};
+      if(!item||local.some((v,i)=>v!==item.local[i])){
+        item=distanceMesh(gl,t,local,item?.handle??gl.createBuffer(),state.image?.models);
         pool.set(id,item);
+        if(performance.now()-started>10){
+          await new Promise(resolve=>setTimeout(resolve,0));
+          signal?.throwIfAborted();started=performance.now();
+        }
       }
-      if(!item.count)continue;
       gl.uniform1f(u.grid,step);
       gl.uniform2f(u.offset,-dx,-dz);
       gl.uniform2f(u.band,near,far);
-      bind(gl,item.handle);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,item.count);
+      const half=16*step;
+      for(const part of item.parts){
+        const x=part.x+dx,z=part.z+dz,y=(part.low+part.high)*.5-altitude;
+        const distance=Math.hypot(x,z);
+        if(distance-half*Math.SQRT2>far || distance+half*Math.SQRT2<near)continue;
+        const radius=Math.hypot(half*Math.SQRT2,(part.high-part.low)*.5);
+        const forward=x*s+z*c,depth=-forward*cp+y*sp;
+        if(depth+radius<=0 || Math.abs(x*c-z*s)>depth*tx+radius*marginX ||
+           Math.abs(y*cp+forward*sp)>depth*ty+radius*marginY)continue;
+        bind(gl,item.handle,part.start*words*2);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,part.count);
+      }
     }
     gl.uniform1i(u.distant,0);
   }
@@ -387,10 +428,21 @@ void main() {
     const cave=Number.isFinite(params.y) || /@-?\d+$/.test(layer);
     const fallback=cave ? params.y ?? Number(layer.split('@').pop()) : 70;
     const centerFlags=center?.[((cz&127)*128+(cx&127))*5+4]||0;
-    const terrain=raw===empty?fallback:raw-((centerFlags&64)?(centerFlags&16?2:1):(centerFlags&128)?.5:0);
+    const snow= center?.snow?.[((cz&127)*128+(cx&127))];
+    const terrain=raw===empty?fallback:snow?raw-1+snow/8:raw-((centerFlags&64)?(centerFlags&16?2:1):(centerFlags&128)?.5:0);
     const at=((cz&127)*128+(cx&127));
-    const floor=ground && center && runs.get(center)?.start[at]?runs.get(center).floor[at]:terrain;
-    const altitude=ground?Math.max(floor+.2,params.landing?terrain+3.5:params.eyeY??floor+1.62):params.focusY??terrain;
+    const floor=ground && center && !snow && runs.get(center)?.start[at]?runs.get(center).floor[at]:terrain;
+    const altitude=ground?(params.landing?terrain+3.5:params.eyeY??floor+1.62):params.focusY??terrain;
+    canvas.surfaceY=null;
+    if(ground){
+      const outside=cave?params.exterior:center;
+      if(outside){
+        indexRuns(outside);
+        const flags=outside[at*5+4],y=signed(outside[at*5]);
+        if(y!==empty)canvas.surfaceY=outside.snow?.[at]?y-1+outside.snow[at]/8:runs.get(outside)?.start[at]?runs.get(outside).floor[at]:
+          y-((flags&64)?(flags&16?2:1):(flags&128)?.5:0);
+      }
+    }
     // Pick an open line of sight by measuring the skyline in a cone.
     // All samples are taken from sectors already loaded for this frame.
     if (ground && center && grid===1) {
@@ -477,13 +529,30 @@ void main() {
     }
     if (orbit && !reuse && !pick) state.geometry={identity,blocks,parts:[],ready:false};
     let visible=false, count=0;
+    // Test cached strips against the five camera planes, including on pitch changes.
+    const cp0=Math.cos(params.pitch||0),sp0=Math.sin(params.pitch||0);
+    const ahead=[-sine*cp0,sp0,-cosine*cp0];
+    const right=[cosine,0,-sine],up=[sine*sp0,cp0,cosine*sp0];
+    const planes=[ahead];
+    for(const sign of [-1,1]){
+      planes.push(ahead.map((v,i)=>v+sign*right[i]*lens*h/w));
+      planes.push(ahead.map((v,i)=>v+sign*up[i]*lens));
+    }
+    let bounds;
+    function inView(b){
+      if(!ground || !b)return true;
+      const pad=4+grid;
+      return planes.every(([a,bv,c])=>
+        a*(b[a>0?3:0]*grid-dx)+bv*(b[bv>0?4:1]-altitude)+c*(b[c>0?5:2]*grid-dz)
+        >= -pad*(Math.abs(a)+Math.abs(bv)+Math.abs(c)));
+    }
     function flush() {
       if (!count) return;
       let handle=state.stream;
       if (orbit && !pick && state.geometry) {
-        if (state.geometry.parts.length<16) {
+        if (state.geometry.parts.length<64) {
           handle=gl.createBuffer();
-          state.geometry.parts.push({handle,count});
+          state.geometry.parts.push({handle,count,bounds});
         } else {
           for (const part of state.geometry.parts) gl.deleteBuffer(part.handle);
           state.geometry=null;
@@ -491,14 +560,22 @@ void main() {
       }
       bind(gl,handle);
       gl.bufferData(gl.ARRAY_BUFFER,buffer,handle===state.stream?gl.STREAM_DRAW:gl.STATIC_DRAW,0,count*words);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,count);
+      if(inView(bounds))gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,count);
+      bounds=null;
       count=0;
     }
     function quad(bx,bz,y,drop,id,face,flags,light,lower=0,west=0,east=0,north=0,south=0) {
       if (!id || id>=4096) return;
+      if(ground){
+        if(!bounds)bounds=[bx,y-drop,bz,bx,y,bz];
+        else {
+          bounds[0]=Math.min(bounds[0],bx);bounds[1]=Math.min(bounds[1],y-drop);bounds[2]=Math.min(bounds[2],bz);
+          bounds[3]=Math.max(bounds[3],bx);bounds[4]=Math.max(bounds[4],y);bounds[5]=Math.max(bounds[5],bz);
+        }
+      }
       const p=count*words;
       buffer[p]=bx; buffer[p+1]=bz;
-      buffer[p+2]=y*2; buffer[p+3]=drop*2;
+      buffer[p+2]=y*8; buffer[p+3]=drop*8;
       buffer[p+4]=id; buffer[p+5]=(flags&16383)|(face<<14);
       buffer[p+6]=Math.max(16,light); buffer[p+7]=lower;
       const a=p*2+16;
@@ -510,7 +587,7 @@ void main() {
     // Model vertices use the JSON block-local origin. A single texture buffer
     // supplies positions and UVs to both the visible and the picking shader.
     function model(id,bx,bz,high,flags,light) {
-      if (grid!==1 || !relief) return false;
+      if (grid!==1 || !relief || id===shapes?.powderSnow) return false;
       const shape=shapes?.models.get(id);
       if (!shape) return false;
       const distance=ground?Math.hypot(bx-dx,bz-dz):0;
@@ -539,13 +616,14 @@ void main() {
         const drop=extend && neighbor!==empty ? Math.max(minDrop,y-neighbor) : minDrop;
         if (drop<=0) continue;
         const alongZ=Math.abs(dir)===pitch;
-        if(!(flags&32) && !lower && (atlas.models?.rims.has(east)||atlas.models?.rims.has(south)))lower=atlas.models.dirt;
+        if(!(flags&32) && !lower && (east===shapes?.snowEdge||shapes?.rims.has(east)||shapes?.rims.has(south)))lower=atlas.models.dirt;
         quad(bx,bz,y,drop,alongZ?south:east,alongZ?2:1,flags,light,lower|(dir<0?32768:0));
       }
     }
     let lastYield=performance.now();
     if (reuse) {
-      for (const {handle,count} of mesh.parts) {
+      for (const {handle,count,bounds} of mesh.parts) {
+        if(!inView(bounds))continue;
         bind(gl,handle);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,count);
       }
@@ -559,6 +637,7 @@ void main() {
       const data=tile.data;
       const spans=runs.get(data);
       for (let j=127;j>=0;j--) {
+        if(ground && (j&15)===15)flush();
         const rz=z0+(j+.5)*grid;
         if (!relief && Math.abs(rz-sy)>vertical+edge) continue;
         for (let i=127;i>=0;i--) {
@@ -599,6 +678,17 @@ void main() {
           }
           const light=Math.max(20,sun.ambient+sun.direct*(1-shadow)-Math.min(40,ao*6)*sun.ambient/140);
           const bx=ox+i,bz=oz+j;
+          if(data.snow?.[at] && grid===1 && data[src+1]===shapes?.snow){
+            const thick=data.snow[at]/8,soil=signed(data[src])-1;
+            const top=soil+thick, side=data.support[at*2+1]||shapes.dirt;
+            // Keep the real depth of the snow and repeat dirt only under the rim.
+            quad(bx,bz,top,0,shapes.snow,0,flags&15,light,0,contact(west),contact(eastRise),contact(north),contact(southRise));
+            if(relief) {
+              walls(bx,bz,pos,top,thick,shapes.snowBlock||shapes.snow,shapes.snowBlock||shapes.snow,0,light,0,false);
+              walls(bx,bz,pos,soil,0,side,side,0,light*.91);
+            }
+            continue;
+          }
           if (first) {
             for(let k=first;k<data.length && data[k]===at;k+=7) {
               const high=signed(data[k+1]),low=signed(data[k+2]),shape=data[k+6];
@@ -685,7 +775,7 @@ void main() {
       }
     }
     flush();
-    if(ground && params.distant?.length)drawDistance(state,params,sun);
+    if(ground && params.distant?.length)await drawDistance(state,params,sun,altitude,signal);
     if (gl.isContextLost() || gl.getError()!==gl.NO_ERROR) {
       state.image=null;
       throw new Error('No se pudo dibujar el terreno en WebGL.');
