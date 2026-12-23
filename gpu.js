@@ -10,7 +10,9 @@ layout(location=1) in uvec4 surface; // sprite, flags & face, sunlight, lower ma
 layout(location=2) in vec4 contact;  // west, east, north, south
 uniform vec2 pixel, offset, heading, aim;
 uniform float grid, altitude;
-uniform bool relief, ground;
+uniform bool relief, ground, distant;
+uniform vec4 pickWindow;
+out vec2 worldOffset;
 uniform vec4 camera;
 uniform float farPlane;
 uniform highp sampler2D geometry;
@@ -40,7 +42,8 @@ void main() {
     material.z=0u;
   } else if (face == 0) {
     p += uv*grid;
-    float ao = mix(contact.x,contact.y,u) + mix(contact.z,contact.w,v);
+    if(distant)y+=contact[gl_VertexID];
+    float ao = distant?0.0:mix(contact.x,contact.y,u) + mix(contact.z,contact.w,v);
     shade = max(shade*0.66667,shade-ao);
   } else if (face == 3) {
     // Screen-facing cutout. Its root sits on the middle of the supporting block.
@@ -68,12 +71,14 @@ void main() {
                                0.577350269*forward-0.816496581*y) : p;
   float depth = relief ? -(1.41421356*forward+y)/65536.0 : (face==3?-0.5:0.0);
   elevation = y+altitude;
+  worldOffset=p;
   if(ground){
     float d=-forward*camera.z+y*camera.w;
     float up=y*camera.z+forward*camera.w;
     const float near=0.055;
     gl_Position=vec4(camera.x*dot(p,vec2(heading.x,-heading.y)),camera.y*up,
       ((farPlane+near)*d-2.*near*farPlane)/(farPlane-near),d);
+    gl_Position.xy=gl_Position.xy*pickWindow.xy+pickWindow.zw*d;
   }else gl_Position = vec4((screen-aim)*pixel,depth,1.0);
 }`;
 
@@ -83,7 +88,9 @@ precision highp int;
 uniform sampler2D atlas;
 uniform vec2 sky;
 uniform float grid, mip;
-uniform bool picking, ground;
+uniform bool picking, ground, distant;
+uniform vec2 band;
+in vec2 worldOffset;
 uniform float farPlane;
 uniform vec3 haze;
 in vec2 uv;
@@ -99,6 +106,8 @@ vec4 sprite(uint id, vec2 st, float level) {
   return textureLod(atlas,(cell+clamp(st,inset,1.0-inset))/64.0,level);
 }
 void main() {
+  float radius=length(worldOffset);
+  if (distant && (radius<band.x || radius>band.y))discard;
   uint flags = material.y;
   uint face = flags >> 14u;
   bool side = face == 1u || face == 2u;
@@ -120,14 +129,14 @@ void main() {
     light = max(shade*0.66667,shade-min(28.0,depth*4.0)-44.0*clamp(1.0-fall+depth,0.0,1.0));
   }
   float level=ground ? clamp(log2(max(0.01,32.*max(length(dFdx(uv)),length(dFdy(uv))))),0.,4.) : mip;
-  vec4 texel = sprite(id,st,level);
+  vec4 texel = sprite(id,st,distant?4.75:level);
   // Cutouts also occur on modded grilles, vines and other non-foliage models.
   // Discard before the pick pass so a hole never receives a tap or writes depth.
-  if (texel.a == 0.0 || ((face == 3u || leaves) && texel.a < 0.42)) discard;
+  if (!distant && (texel.a == 0.0 || ((face == 3u || leaves) && texel.a < 0.42))) discard;
   if (picking) {
     // Same texture discard and depth test as the visible render. Return the
     // hit elevation, including fractional positions on walls and half slabs.
-    uint value=uint(round((elevation+8192.0)*256.0));
+    uint value=ground?uint(clamp(round(1024./gl_FragCoord.w),1.,16777215.)):uint(round((elevation+8192.0)*256.0));
     color=vec4(vec3(uvec3(value & 255u,(value>>8u)&255u,value>>16u))/255.0,1.);
     return;
   }
@@ -143,7 +152,12 @@ void main() {
   vec3 rgb = texel.rgb*max(sunlight,fire*vec3(1.0,0.8,0.6))/256.0;
   float bounce = max(0.0,86.0/255.0-dot(rgb,vec3(0.25,0.5,0.25)))*light/256.0;
   rgb += bounce*vec3(0.16667,0.2,0.25)+vec3(lamp,lamp*0.5,sky.x*0.2)/255.0;
-  if(ground)rgb=mix(rgb,haze,smoothstep(0.48,0.97,1.0/(gl_FragCoord.w*farPlane)));
+  if(ground) {
+    float distanceToEye=1./gl_FragCoord.w;
+    float air=farPlane>256. ? .16*smoothstep(52.,320.,distanceToEye)+.43*smoothstep(180.,min(3000.,farPlane),distanceToEye)
+                        : smoothstep(.48,.97,distanceToEye/farPlane);
+    rgb=mix(rgb,haze,air);
+  }
   color = vec4(rgb,1.0);
 }`;
 
@@ -171,7 +185,7 @@ void main() {
     gl.enable(gl.DEPTH_TEST);
     gl.clearColor(16/255,28/255,33/255,1);
     const uniforms = {};
-    for (const name of ['pixel','offset','grid','altitude','relief','sun','sky','mip','heading','aim','picking','camera','ground','farPlane','haze','geometry'])
+    for (const name of ['pixel','offset','grid','altitude','relief','sun','sky','mip','heading','aim','picking','camera','ground','farPlane','haze','geometry','pickWindow','distant','band'])
       uniforms[name] = gl.getUniformLocation(program,name);
     for (let i=0; i<3; i++) {
       gl.enableVertexAttribArray(i);
@@ -283,6 +297,75 @@ void main() {
     gl.vertexAttribPointer(2,4,gl.BYTE,false,words*2,16);
   }
 
+  // Draw contiguous height meshes from the server's existing 4- and 16-block
+  // samples. Shared corner elevations prevent cracks across region boundaries.
+  function drawDistance(state,p,sun){
+    const {gl,uniforms:u}=state;
+    const pool=state.landscape??=new Map();
+    const loaded=new Map(p.distant.map(t=>[[t.step,t.x,t.z].join(),t]));
+    for(const [id,entry] of pool)if(!loaded.has(id)){
+      gl.deleteBuffer(entry.handle);
+      pool.delete(id);
+    }
+    gl.uniform1i(u.distant,1);
+    const brightness=Math.min(245,sun.ambient+sun.direct*.88);
+    for(const [id,t] of loaded){
+      const {step,x,z,data}=t;
+      const size=step*128;
+      const dx=x*size-p.x, dz=z*size-p.z;
+      const near=step===4 || !p.mediumReady ? 90 : 350;
+      const far=step===4 ? 402 : p.horizon;
+      if(Math.hypot(Math.max(0,Math.abs(dx+size/2)-size/2),Math.max(0,Math.abs(dz+size/2)-size/2))>far)continue;
+      const local=new Array(9);
+      for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++)local[4+j*3+i]=loaded.get([step,x+i,z+j].join())?.data;
+      let item=pool.get(id);
+      if(!item || item.light!==brightness || local.some((v,i)=>v!==item.local[i])){
+        const handle=item?.handle??gl.createBuffer();
+        const points=new Int16Array(129*129);
+        const buffer=new Uint16Array(area*words),contact=new Int8Array(buffer.buffer);
+        let count=0;
+        for(let j=0;j<=128;j++)for(let i=0;i<=128;i++){
+          let sum=0,samples=0;
+          for(let b=j-1;b<=j;b++)for(let a=i-1;a<=i;a++){
+            const piece=local[4+(b>>7)*3+(a>>7)];
+            if(!piece)continue;
+            const y=signed(piece[((b&127)*128+(a&127))*5]);
+            if(y!==empty){sum+=y;samples++;}
+          }
+          points[j*129+i]=samples?Math.round(sum/samples):empty;
+        }
+        for(let j=0;j<128;j++)for(let i=0;i<128;i++){
+          const src=(j*128+i)*5;
+          if(data[src]===32768 || !data[src+1])continue;
+          const a=j*129+i;
+          const h0=points[a],h1=points[a+1],h2=points[a+129],h3=points[a+130];
+          const mid=Math.round((h0+h1+h2+h3)/4);
+          const off=count++*words;
+          buffer[off]=i;buffer[off+1]=j;buffer[off+2]=mid*2;
+          buffer[off+4]=data[src+4]&64?data[src+2]:data[src+1];
+          buffer[off+5]=data[src+4]&15;
+          const slope=Math.max(-.38,Math.min(.18,((h0+h2-h1-h3)*.13+(h0+h1-h2-h3)*.1)/step));
+          buffer[off+6]=Math.min(255,brightness*(.91+slope));
+          for(let k=0;k<4;k++){
+            const value=points[a+(k&1)+(k>>1)*129];
+            contact[off*2+16+k]=Math.max(-127,Math.min(127,value-mid));
+          }
+        }
+        gl.bindBuffer(gl.ARRAY_BUFFER,handle);
+        gl.bufferData(gl.ARRAY_BUFFER,buffer,gl.STATIC_DRAW,0,count*words);
+        item={local,light:brightness,count,handle};
+        pool.set(id,item);
+      }
+      if(!item.count)continue;
+      gl.uniform1f(u.grid,step);
+      gl.uniform2f(u.offset,-dx,-dz);
+      gl.uniform2f(u.band,near,far);
+      bind(gl,item.handle);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,item.count);
+    }
+    gl.uniform1i(u.distant,0);
+  }
+
   async function render(state, params, sky, atlas, tiles, present, signal) {
     signal?.throwIfAborted();
     const {canvas, gl, uniforms:u, buffer, contacts} = state;
@@ -307,7 +390,7 @@ void main() {
     const terrain=raw===empty?fallback:raw-((centerFlags&64)?(centerFlags&16?2:1):(centerFlags&128)?.5:0);
     const at=((cz&127)*128+(cx&127));
     const floor=ground && center && runs.get(center)?.start[at]?runs.get(center).floor[at]:terrain;
-    const altitude=ground?Math.max(floor+.2,params.eyeY??floor+1.62):params.focusY??terrain;
+    const altitude=ground?Math.max(floor+.2,params.landing?terrain+3.5:params.eyeY??floor+1.62):params.focusY??terrain;
     // Pick an open line of sight by measuring the skyline in a cone.
     // All samples are taken from sectors already loaded for this frame.
     if (ground && center && grid===1) {
@@ -348,10 +431,13 @@ void main() {
     gl.viewport(0,0,pick?1:w,pick?1:h);
     gl.clearColor(pick?0:16/255,pick?0:28/255,pick?0:33/255,1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    const haze=ground && !cave && window.krakenSky?.(gl,params,sky,sun);
+    const haze=ground && !pick && !cave && window.krakenSky?.(gl,params,sky,sun);
     gl.activeTexture(gl.TEXTURE0);
     gl.uniform1i(u.ground,ground?1:0);
-    gl.uniform1f(u.farPlane,far);
+    gl.uniform1f(u.farPlane,params.horizon||far);
+    gl.uniform1i(u.distant,0);
+    if(ground && pick)gl.uniform4f(u.pickWindow,w,h,-2*sx*zoom,2*sy*zoom);
+    else gl.uniform4f(u.pickWindow,1,1,0,0);
     gl.uniform3fv(u.haze,haze||[.063,.11,.13]);
     const lens=1/Math.tan((params.fov??1.25)/2);
     gl.uniform4f(u.camera,lens*h/w,lens,Math.cos(params.pitch||0),Math.sin(params.pitch||0));
@@ -389,12 +475,12 @@ void main() {
       for (const part of mesh.parts) gl.deleteBuffer(part.handle);
       state.geometry=null;
     }
-    if (orbit && !reuse) state.geometry={identity,blocks,parts:[],ready:false};
+    if (orbit && !reuse && !pick) state.geometry={identity,blocks,parts:[],ready:false};
     let visible=false, count=0;
     function flush() {
       if (!count) return;
       let handle=state.stream;
-      if (orbit && state.geometry) {
+      if (orbit && !pick && state.geometry) {
         if (state.geometry.parts.length<16) {
           handle=gl.createBuffer();
           state.geometry.parts.push({handle,count});
@@ -599,6 +685,7 @@ void main() {
       }
     }
     flush();
+    if(ground && params.distant?.length)drawDistance(state,params,sun);
     if (gl.isContextLost() || gl.getError()!==gl.NO_ERROR) {
       state.image=null;
       throw new Error('No se pudo dibujar el terreno en WebGL.');
@@ -609,7 +696,15 @@ void main() {
       gl.bindFramebuffer(gl.FRAMEBUFFER,null);
       const value=bytes[0]+bytes[1]*256+bytes[2]*65536;
       if (!value) return null;
+      if(ground){
+        const depth=value/1024, right=2*sx*zoom/(h*lens), up=-2*sy*zoom/(h*lens);
+        const cp=Math.cos(params.pitch||0),sp=Math.sin(params.pitch||0);
+        const ahead=cp-up*sp;
+        return {x:x+depth*(right*cosine-ahead*sine),z:z-depth*(right*sine+ahead*cosine),
+                y:altitude+depth*(sp+up*cp),distant:depth*Math.hypot(right,ahead)>90};
+      }
       const y=value/256-8192;
+      if(!relief)return {x:x+sx,z:z+sy,y};
       const forward=sy*Math.sqrt(3)+(y-altitude)*Math.SQRT2;
       return {x:x+sx*cosine+forward*sine,z:z-sx*sine+forward*cosine,y};
     }

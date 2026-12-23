@@ -146,9 +146,10 @@
       PageUp:'raise',PageDown:'lower'};
     const active=()=>camera.mode==='ground';
     let pitch,eyeY,lastY,lens,raf,previous,boosted=false;
-    let firstEntry=true, seekHeading=false;
+    let firstEntry=true, seekHeading=false, landing=false;
     const baseLens=()=>Math.tan((innerWidth>innerHeight?67:85)*rad/2);
     function reset() {
+      landing=false;
       stop();
       pitch=-10*rad;
       eyeY=lastY=null;
@@ -203,6 +204,7 @@
       }
     }
     function resetHeight() {
+      landing=false;
       seekHeading=false;
       eyeY=null;
       pitch=-10*rad;
@@ -286,6 +288,24 @@
     reset();
     return {
       stop,reset,
+      snapshot() {
+        return {pitch,eyeY,lastY,lens};
+      },
+      travel(y) {
+        stop();
+        landing=y==null;
+        seekHeading=landing;
+        // A picked span can be a bridge above the terrain's base layer.
+        // Start at eye height above that surface, keeping the heading and lens.
+        eyeY=lastY=y==null?null:clamp(y+1.62,-2047,2048);
+        pitch=-10*rad;
+      },
+      restore(saved) {
+        stop();
+        seekHeading=false;
+        landing=false;
+        ({pitch,eyeY,lastY,lens}=saved);
+      },
       toggle(enabled) {
         reset();
         seekHeading=enabled && firstEntry && camera.angle===0;
@@ -308,12 +328,13 @@
         camera.angle=heading;
         return true;
       },
-      update(y,requested) {
+      update(y,requested,landed) {
+        if(landing && landed){eyeY=y;landing=false;}
         lastY=y;
         if (requested!=null && requested===eyeY) eyeY=y;
       },
       configure(p) {
-        Object.assign(p,{pitch,eyeY,fov:2*Math.atan(lens),far:104});
+        Object.assign(p,{pitch,eyeY,landing,fov:2*Math.atan(lens),far:104});
       },
       get height() {return lastY;},
       get min() {return lens>=1.38;},

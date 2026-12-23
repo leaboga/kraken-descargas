@@ -33,6 +33,23 @@
   let due = Infinity, work, lastMotion = -Infinity, lastDraw = -Infinity;
   const compass=document.querySelector('.compass svg'), north=document.querySelector('.compass span');
   let orbit=false, orbitFrame, lastTurn=0, rotating=false, tap, pickSerial=0, twist=0;
+  let firstTap, previousView, travelTimer, fromGround=false;
+  const travel=document.createElement('div'), travelText=document.createElement('span');
+  const travelBack=document.createElement('button');
+  if (direct) {
+    travel.id='travel';
+    travel.className='panel';
+    travel.hidden=true;
+    travelText.setAttribute('role','status');
+    travelBack.id='travelBack';
+    travelBack.type='button';
+    travelBack.textContent='Volver';
+    travelBack.title='Volver a la vista anterior (Z)';
+    travelBack.onclick=returnToView;
+    travel.append(travelText,travelBack);
+    $('tools').append(travel);
+    $('help').textContent+=' Tocá dos veces o hacé doble clic para mover la cámara a un bloque. Z vuelve a la vista anterior.';
+  }
   const ground=direct && $('explore') && $('groundControls') && window.KrakenGround?.({
     camera,exit:()=>mode('3d'),redraw(settled=false) {
       lastMotion=settled ? -Infinity : performance.now();
@@ -114,7 +131,7 @@
     bar.style.width = blocks * scale + 'px';
     distance.textContent = blocks + (blocks === 1 ? ' bloque' : ' bloques');
     $('closer').disabled = camera.zoom >= 48;
-    $('farther').disabled = camera.zoom <= 0.05;
+    $('farther').disabled = camera.zoom <= minimumZoom();
   }
 
   function schedule(delay, earliest = false) {
@@ -127,11 +144,16 @@
       timer=setTimeout(()=>{due=Infinity;load();},Math.max(0,at-Date.now()));
     }
   }
+  function minimumZoom(){
+    if(!direct || !layer)return .05;
+    return Math.max(.001,Math.min(.05,viewport.dpi*Math.min(viewport.width,viewport.height)*.65/
+      (layer.maxX-layer.minX+layer.maxZ-layer.minZ+2)));
+  }
   function changed(delay = 100) {
     if (!layer) return;
     camera.x = clamp(camera.x, layer.minX, layer.maxX);
     camera.z = clamp(camera.z, layer.minZ, layer.maxZ);
-    camera.zoom = clamp(camera.zoom, 0.05, 48);
+    camera.zoom = clamp(camera.zoom,minimumZoom(),48);
     revision++;
     if (!drawing) drawing = requestAnimationFrame(paint);
     if (work) {
@@ -144,6 +166,10 @@
     const gap = orbit || rotating || camera.mode==='ground' ? 32 : direct ? 58 : 240;
     schedule(delay ? Math.max(0,gap-(performance.now()-lastDraw)) : 0,true);
   }
+
+  window.addEventListener('kraken-detail',()=>{
+    if (camera.mode==='ground') changed(0);
+  });
 
   function center(fit) {
     stopOrbit();
@@ -181,6 +207,8 @@
     $('tools').hidden = $('world').hidden = false;
     if (change) {
       stopOrbit();
+      previousView=null;fromGround=false;
+      travel.hidden=true;
       if (camera.mode==='ground') ground.reset();
       camera.focusY=null;
       if (!frame) notice('Cargando el mundo…');
@@ -259,7 +287,7 @@
     img.style.height=exploring?'100%':params.h/dpi+'px';
     if (exploring) {
       img.style.transform='translate3d(-50%,-50%,0)';
-      ground.update(altitude,params.eyeY);
+      ground.update(altitude,params.eyeY,params.landing && !building);
     }
     img.style.opacity='';
     const start=performance.now();
@@ -401,6 +429,10 @@
   }
   function stopOrbit() {
     pickSerial++;
+    if (firstTap) {
+      clearTimeout(firstTap.timer);
+      firstTap=null;
+    }
     rotating=false;
     if (!orbit) return;
     orbit=false;
@@ -447,16 +479,63 @@
     updateOrbitButton();
     $('help').textContent+=' En relieve, tocá un bloque para orbitarlo. Arrastrá para detener el giro. Girá con dos dedos, con el botón derecho o con Q y E. Espacio activa o detiene la órbita. Escape la detiene.';
   }
-  async function focus(e) {
-    if (!frame?.pick || camera.mode!=='3d' || frame.mode!=='3d' || frame.layer!==layer.id) return;
-    const target=frame, serial=++pickSerial;
-    const bounds=target.img.getBoundingClientRect();
-    const px=(e.clientX-bounds.left)*target.w/bounds.width;
-    const py=(e.clientY-bounds.top)*target.h/bounds.height;
+  function feedback(text) {
+    clearTimeout(travelTimer);
+    travelText.textContent=text;
+    travelBack.hidden=!previousView;
+    travel.hidden=false;
+    travelTimer=setTimeout(()=>{
+      if (!travel.contains(document.activeElement)) travel.hidden=true;
+      else travel.addEventListener('focusout',()=>{travel.hidden=true;},{once:true});
+    },previousView?8500:2100);
+  }
+  function returnToView() {
+    if (!previousView || !layer || previousView.layer!==layer.id) return;
+    stopOrbit();
+    fromGround=false;
+    const saved=previousView;
+    previousView=null;
+    mode(saved.camera.mode);
+    Object.assign(camera,saved.camera);
+    camera.zoom*=viewport.dpi/saved.dpi;
+    if (saved.ground) ground.restore(saved.ground);
+    terrain.focus({preventScroll:true});
+    changed(0);
+    feedback('Vista anterior');
+  }
+  async function pickPoint(point,traveling) {
+    const {target,px,py,serial}=point;
+    if (serial!==pickSerial || layer?.id!==target.layer || camera.mode!==target.mode) return;
     let hit;
     try { hit=await target.pick(px,py); }
-    catch { return; }
-    if (!hit || serial!==pickSerial || layer?.id!==target.layer || camera.mode!=='3d') return;
+    catch { hit=null; }
+    if (serial!==pickSerial || layer?.id!==target.layer || camera.mode!==target.mode) return;
+    if (!hit || ![hit.x,hit.y,hit.z].every(Number.isFinite) || hit.y<=-8192 ||
+        hit.x<layer.minX || hit.x>layer.maxX+1 || hit.z<layer.minZ || hit.z>layer.maxZ+1) {
+      if (traveling) feedback('Elegí un bloque visible');
+      return;
+    }
+    if (traveling) {
+      const overview=fromGround && previousView?.ground;
+      if (overview) {
+        mode('ground');
+        camera.angle=previousView.camera.angle;
+        camera.zoom=previousView.camera.zoom*viewport.dpi/previousView.dpi;
+        ground.restore(overview);
+      } else {
+        previousView={camera:{...camera},layer:layer.id,dpi:viewport.dpi,
+          ground:camera.mode==='ground' ? ground.snapshot() : null};
+      }
+      camera.x=hit.x;
+      camera.z=hit.z;
+      camera.focusY=camera.mode==='3d'?hit.y:null;
+      if (camera.mode==='ground') ground.travel(overview || hit.distant ? null : hit.y);
+      else camera.zoom=Math.max(camera.zoom,14);
+      changed(0);
+      const block=camera.mode==='ground'?Math.floor:Math.round;
+      feedback('Cámara · X '+block(camera.x)+'   Z '+block(camera.z));
+      return;
+    }
     camera.x=hit.x;
     camera.z=hit.z;
     camera.focusY=hit.y;
@@ -465,7 +544,26 @@
     else changed(0);
   }
 
+  // Pointer events handle mouse, touch and stylus uniformly. Only a short,
+  // stationary second tap qualifies. A second finger always cancels the tap.
+  function finishTap(e,double) {
+    if (!frame?.pick || frame.mode!==camera.mode || frame.layer!==layer?.id) return;
+    const bounds=frame.img.getBoundingClientRect();
+    const point={target:frame,serial:++pickSerial,
+      px:(e.clientX-bounds.left)*frame.w/bounds.width,
+      py:(e.clientY-bounds.top)*frame.h/bounds.height};
+    if (double) {
+      pickPoint(point,true);
+      return;
+    }
+    firstTap={x:e.clientX,y:e.clientY,type:e.pointerType,t:performance.now(),timer:setTimeout(()=>{
+      firstTap=null;
+      if (point.target.mode==='3d') pickPoint(point,false);
+    },350)};
+  }
+
   function mode(value) {
+    fromGround=false;
     if (camera.mode===value || (value==='ground' && !ground)) return;
     stopOrbit();
     pointers.clear();
@@ -490,7 +588,7 @@
   function move(fromX, fromY, toX, toY, factor = 1, radians = 0) {
     if (!layer) return;
     const [x,z]=unproject(fromX,fromY);
-    camera.zoom=clamp(camera.zoom*factor,0.05,48);
+    camera.zoom=clamp(camera.zoom*factor,minimumZoom(),48);
     camera.angle=(camera.angle+radians)%(Math.PI*2);
     const [nx,nz]=unproject(toX,toY);
     camera.x+=x-nx;
@@ -515,9 +613,11 @@
   terrain.addEventListener('pointerdown',e=>{
     const manual=direct && camera.mode==='3d' && (e.button===2 || e.shiftKey);
     if (!layer || (e.button!==0 && !manual) || pointers.size>=2) return;
+    const double=firstTap && firstTap.type===e.pointerType && performance.now()-firstTap.t<=350 &&
+      Math.hypot(e.clientX-firstTap.x,e.clientY-firstTap.y)<(e.pointerType==='mouse'?8:24);
     stopOrbit();
-    tap=direct && !pointers.size && !manual && camera.mode==='3d' ?
-      {x:e.clientX,y:e.clientY,t:performance.now()} : null;
+    tap=direct && !pointers.size && !manual ?
+      {x:e.clientX,y:e.clientY,t:performance.now(),double} : null;
     twist=0;
     terrain.setPointerCapture(e.pointerId);
     pointers.set(e.pointerId,{x:e.clientX,y:e.clientY,manual});
@@ -557,7 +657,7 @@
     if (pointers.size) { tap=null; return; }
     lastMotion=-Infinity;
     if (tap && e.type==='pointerup' && performance.now()-tap.t<500 &&
-        Math.hypot(e.clientX-tap.x,e.clientY-tap.y)<6) focus(e);
+        Math.hypot(e.clientX-tap.x,e.clientY-tap.y)<6) finishTap(e,tap.double);
     tap=null;
     if (wasRotating) changed(0);
     else if (frame?.building || frame?.version!==revision) schedule(0,true);
@@ -572,11 +672,13 @@
     zoom(Math.exp(clamp(-delta/300,-1,1)), e.clientX-viewport.width/2, e.clientY-viewport.height/2);
   }, { passive:false });
   terrain.addEventListener('dblclick', e => {
+    if (direct) {e.preventDefault();return;}
     stopOrbit();
     zoom(2,e.clientX-viewport.width/2,e.clientY-viewport.height/2);
   });
   terrain.addEventListener('keydown', e => {
     if (!layer || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.code==='KeyZ' && previousView) {e.preventDefault();returnToView();return;}
     if (camera.mode==='ground') return;
     if (e.key.startsWith('Arrow')) stopOrbit();
     const x = viewport.width*0.15, y = viewport.height*0.15;
@@ -601,6 +703,14 @@
   $('farther').onclick = () => zoom(1/1.6);
   $('home').onclick = () => center(false);
   $('fit').onclick = () => center(true);
+  if (ground && $('worldTravel')) $('worldTravel').onclick=()=>{
+    if (!layer || camera.mode!=='ground')return;
+    previousView={camera:{...camera},layer:layer.id,dpi:viewport.dpi,ground:ground.snapshot()};
+    mode('2d');
+    fromGround=true;
+    center(true);
+    feedback('Doble toque para viajar');
+  };
   $('flat').onclick = () => mode('2d');
   $('relief').onclick = () => mode('3d');
   window.addEventListener('resize', () => {

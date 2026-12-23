@@ -167,6 +167,17 @@
       const x0=Math.floor((p.x-rx)/size), x1=Math.floor((p.x+rx)/size);
       const z0=Math.floor((p.z-rz)/size), z1=Math.floor((p.z+rz)/size);
       if ((x1-x0+1)*(z1-z0+1)>(step===1 && p.zoom>=6?65:36) && step!==16) continue;
+      if(step===16){
+        const prefix=p.layer+'/16/';
+        for(const [label,file] of Object.entries(info.indices?.[p.layer]?info.band:info.files)){
+          if(!label.startsWith(prefix))continue;
+          const [x,z]=label.slice(prefix.length).split('/').map(Number);
+          if(x<x0||x>x1||z<z0||z>z1)continue;
+          const dist=Math.hypot((x+.5)*size-p.x,(z+.5)*size-p.z);
+          list.push({file,x,z,step,dist});
+        }
+        break;
+      }
       for (let x=x0-1;x<=x1+1;x++) for (let z=z0-1;z<=z1+1;z++) {
         const label=[p.layer,step,x,z].join('/');
         const sector=(info.indices?.[p.layer]?info.band:info.files)[label];
@@ -180,7 +191,7 @@
       break;
     }
     const near=(a,b)=>a.dist-b.dist;
-    return {list:list.sort(near).slice(0,65), neighbors:neighbors.sort(near)};
+    return {list:list.sort(near).slice(0,list[0]?.step===16?list.length:65), neighbors:neighbors.sort(near)};
   }
   function prefetch(neighbors) {
     if (document.hidden || navigator.connection?.saveData ||
@@ -234,6 +245,70 @@
     }catch{button.textContent='Reintentar búsqueda';}
     finally{button.disabled=false;}
   });
+  // Keep the overview out of the close-range LRU. Its downloads must survive
+  // camera changes, but should never hold up the first detailed frame.
+  const landscape=new Map();
+  let overviewJob,detailTimer;
+  function panorama(p,index) {
+    if(p.mode!=='ground' || index){
+      overviewJob?.cancel.abort();overviewJob=null;return;
+    }
+    const overview=[],middle=[];
+    const layer=info.layers.find(l=>l.id===p.layer);
+    p.horizon=Math.max(512,Math.hypot(layer.maxX-layer.minX,layer.maxZ-layer.minZ,2600)+128);
+    const tag=[p.layer,info.updated,Math.floor(p.x/128),Math.floor(p.z/128)].join('|');
+    if(overviewJob?.tag!==tag){
+      overviewJob?.cancel.abort();
+      const prefix=p.layer+'/';
+      for(const [path,file] of Object.entries(info.files)){
+        if(!path.startsWith(prefix))continue;
+        const [step,x,z]=path.slice(prefix.length).split('/').map(Number);
+        if(step!==16 && step!==4)continue;
+        const side=128*step;
+        const dist=Math.hypot(Math.max(0,Math.abs((x+.5)*side-p.x)-side/2),
+                              Math.max(0,Math.abs((z+.5)*side-p.z)-side/2));
+        if(step===4 && dist>620)continue;
+        (step===16?overview:middle).push({file,x,z,step,dist});
+      }
+      const near=(a,b)=>a.dist-b.dist;
+      const all=[...overview.sort(near),...middle.sort(near)];
+      const job=overviewJob={tag,all,cancel:new AbortController(),running:false};
+      job.load=async()=>{
+        if(job.running || job.cancel.signal.aborted)return;
+        job.running=true;
+        let pos=0;
+        await Promise.all(Array.from({length:3},async()=>{
+          while(pos<all.length && !job.cancel.signal.aborted){
+            const item=all[pos++];
+            if(landscape.has(item.file))continue;
+            const ctrl=new AbortController(),stop=()=>ctrl.abort();
+            const timeout=setTimeout(stop,20000);
+            job.cancel.signal.addEventListener('abort',stop,{once:true});
+            try{
+              const data=await unpack(item.file,ctrl.signal);
+              if(data.length!==81920 || ctrl.signal.aborted)continue;
+              landscape.set(item.file,data);
+              if(!detailTimer)detailTimer=setTimeout(()=>{
+                detailTimer=null;
+                if(overviewJob)window.dispatchEvent(new Event('kraken-detail'));
+              },240);
+            }catch{/* Retry a missing tile on the next refresh. */}
+            finally{clearTimeout(timeout);job.cancel.signal.removeEventListener('abort',stop);}
+          }
+        }));
+        const keep=new Set(overviewJob?.all.map(e=>e.file));
+        for(const k of landscape.keys())if(landscape.size>48&&!keep.has(k))landscape.delete(k);
+        job.running=false;
+        job.retry=Date.now()+30000;
+      };
+    }
+    const job=overviewJob;
+    if(!job.retry || Date.now()>job.retry)job.load();
+    p.distant=job.all.filter(t=>landscape.has(t.file)).map(t=>({...t,data:landscape.get(t.file)}));
+    p.mediumReady=job.all.every(t=>t.step!==4||landscape.has(t.file));
+    p.overviewReady=job.all.every(t=>t.step!==16||landscape.has(t.file));
+  }
+
   async function draw(p,signal,present,preview=false) {
     clearTimeout(warming);
     const index=info.indices?.[p.layer];
@@ -246,6 +321,7 @@
       info.band=band;
       info.loaded=index;
     }
+    panorama(p,index);
     const {list,neighbors}=sectors(p);
     active={index,p};
     if(!index || !list.length)window.krakenEmpty(!list.length);

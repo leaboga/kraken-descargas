@@ -137,3 +137,13 @@ h1 {display:flex;align-items:center;gap:9px;margin:0;padding:0 14px;line-height:
  [data-mode="ground"] #readout {left:auto;right:var(--right);bottom:var(--bottom)}
  #groundControls .walk {left:auto;right:calc(var(--right) + 68px)}
 }
+
+#travel {position:absolute;top:calc(var(--top) + 110px);left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:10px;max-width:92vw;width:max-content;font-size:13px;padding:0 6px 0 13px;z-index:2}
+#travelBack {color:var(--mint);padding:0 10px;font-weight:650;min-height:40px}
+[data-mode="ground"] #travel {top:calc(var(--top) + 58px)}
+#tools:has(#travel:not([hidden])) #findBand {top:calc(var(--top) + 160px)}
+
+#groundControls #worldTravel {display:flex;position:absolute;right:var(--right);bottom:var(--bottom);padding:0 12px;gap:6px;font-weight:650;font-size:14px;min-height:52px}
+#worldTravel svg {width:19px}
+@media (max-width:380px){#groundControls #worldTravel {padding:0 9px} #worldTravel svg {display:none}}
+@media (max-height:510px) and (min-width:510px){#groundControls #worldTravel {left:calc(var(--left) + 320px);right:auto} }
