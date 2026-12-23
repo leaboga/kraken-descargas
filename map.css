@@ -21,7 +21,7 @@ body {margin:0;overscroll-behavior:none}
 #terrain {position:absolute;inset:0;overflow:hidden;touch-action:none;cursor:grab}
 #terrain:active {cursor:grabbing}
 #terrain:focus-visible {outline:3px solid var(--mint);outline-offset:-3px}
-#terrain img {position:absolute;left:50%;top:50%;pointer-events:none;will-change:transform;transform-origin:center;image-rendering:auto}
+#terrain img, #terrain canvas {position:absolute;left:50%;top:50%;pointer-events:none;will-change:transform;transform-origin:center;image-rendering:auto}
 .sr {position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden}
 .panel, #readout, #notice, .compass {
   background:var(--panel);
@@ -87,3 +87,17 @@ h1 {display:flex;align-items:center;gap:9px;margin:0;padding:0 14px;line-height:
   .actions button+button::before {width:1px;height:65%;left:0;top:18%}
 }
 @media (prefers-reduced-motion:reduce) {#notice.working::before {animation:none}}
+
+#world.pickers {padding:0 4px;gap:0;min-width:0}
+.pickers #worldName,.pickers .arrow {display:none}
+.pickers select {background:transparent;min-width:0;border:0;height:44px;padding:0 4px;font-size:14px;max-width:145px}
+.pickers select:last-child {color:var(--mint);border-left:1px solid var(--line)}
+.pickers option {color:var(--white);background:var(--deep)}
+.pickers option:disabled {color:#93a4a8}
+@media(max-width:540px){
+  header:has(.pickers) h1 {padding:0 8px}
+  header:has(.pickers) .word {display:none}
+  #world.pickers select:last-child {flex-shrink:0;width:clamp(104px,35vw,145px)}
+  .pickers select {max-width:26vw;font-size:13px}
+  .pickers select:last-child {max-width:35vw}
+}

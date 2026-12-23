@@ -76,44 +76,126 @@
     if(location.protocol==='https:' && (!clock||Date.now()-clock.received>9000))syncClock();
     return sky();
   }
-  async function tile(file,signal){
-    if(!cache.has(file)){
-      const raw=await read(file,file,signal,true);
+  const pending=new Map();
+  const capacity=navigator.deviceMemory<=4?72:108;
+  let warming;
+  function tile(file) {
+    // The same encrypted file is often shared between consecutive views. Keep
+    // in-flight fetches independent of a gesture and evict by last use.
+    if (cache.has(file)) {
+      const data=cache.get(file);
+      cache.delete(file);
+      cache.set(file,data);
+      return Promise.resolve(data);
+    }
+    if (pending.has(file)) return pending.get(file).promise;
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),25000);
+    const promise=(async()=>{
+      const raw=await read(file,file,controller.signal,true);
       const stream=new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'));
       const data=new Uint16Array(await new Response(stream).arrayBuffer());
       if(data.length!==81920)throw new Error('Sector incompleto');
-      if(cache.size>=108)cache.delete(cache.keys().next().value);
+      if(cache.size>=capacity)cache.delete(cache.keys().next().value);
       cache.set(file,data);
-    }
-    return cache.get(file);
+      return data;
+    })().finally(()=>{
+      clearTimeout(timeout);
+      if(pending.get(file)?.controller===controller)pending.delete(file);
+    });
+    pending.set(file,{controller,promise});
+    return promise;
   }
-  async function draw(p,signal){
+
+  function sectors(p) {
     const halfW=p.w/(2*p.zoom), halfH=p.h/(2*p.zoom);
-    let rx=halfW,rz=halfH;
-    if(p.mode==='3d')rx=rz=halfW*.707107+halfH*1.224745+44;
-    let list=[];
-    for(const step of [1,4,16]){
+    const relief=p.mode==='3d';
+    const radius=halfW*Math.SQRT1_2+halfH*Math.sqrt(1.5)+44;
+    const rx=relief ? radius : halfW, rz=relief ? radius : halfH;
+    const list=[], neighbors=[];
+    for (const step of [1,4,16]) {
       const size=128*step;
       const x0=Math.floor((p.x-rx)/size), x1=Math.floor((p.x+rx)/size);
       const z0=Math.floor((p.z-rz)/size), z1=Math.floor((p.z+rz)/size);
-      if((x1-x0+1)*(z1-z0+1)>36&&step!==16)continue;
-      for(let x=x0;x<=x1;x++)for(let z=z0;z<=z1;z++){
-        const file=info.files[[p.layer,step,x,z].join('/')];
-        if(file)list.push({file,x,z,step,dist:Math.hypot((x+.5)*size-p.x,(z+.5)*size-p.z)});
+      if ((x1-x0+1)*(z1-z0+1)>36 && step!==16) continue;
+      for (let x=x0-1;x<=x1+1;x++) for (let z=z0-1;z<=z1+1;z++) {
+        const file=(info.indices?.[p.layer]?info.band:info.files)[[p.layer,step,x,z].join('/')];
+        if (!file) continue;
+        const dx=(x+.5)*size-p.x, dz=(z+.5)*size-p.z;
+        const outside=x<x0 || x>x1 || z<z0 || z>z1 ||
+          (relief && Math.abs(dx-dz)>halfW*Math.SQRT2+size+32);
+        (outside ? neighbors : list).push({file,x,z,step,dist:dx*dx+dz*dz});
       }
       break;
     }
-    list.sort((a,b)=>a.dist-b.dist);
-    list=list.slice(0,65);
+    const near=(a,b)=>a.dist-b.dist;
+    return {list:list.sort(near).slice(0,65), neighbors:neighbors.sort(near)};
+  }
+  function prefetch(neighbors) {
+    if (document.hidden || navigator.connection?.saveData ||
+        /2g|3g/.test(navigator.connection?.effectiveType)) return;
+    const next=neighbors.filter(n=>!cache.has(n.file) && !pending.has(n.file)).slice(0,2);
+    if (!next.length) return;
+    warming=setTimeout(()=>{
+      if (document.hidden || pending.size) return;
+      for (const n of next) tile(n.file).catch(()=>{});
+    },650);
+  }
+
+  async function draw(p,signal,present,preview=false) {
+    clearTimeout(warming);
+    const index=info.indices?.[p.layer];
+    if(index && info.loaded!==index){
+      const band=json(await read(index,index,signal,true));
+      signal.throwIfAborted();
+      if(info.indices?.[p.layer]!==index)return;
+      info.band=band;
+      info.loaded=index;
+    }
+    const {list,neighbors}=sectors(p);
+    const emptyHint=document.getElementById('bandHint');
+    if(emptyHint)emptyHint.hidden=!index || list.length>0;
+    const needed=new Set(list.map(n=>n.file));
+    // Keep downloads useful to this camera. A large pan or dimension change
+    // must not sit behind stale requests from a previous view.
+    for (const [file,job] of pending) if (!needed.has(file)) {
+      job.controller.abort();
+      pending.delete(file);
+    }
     let cursor=0;
-    await Promise.all(Array.from({length:Math.min(list.length,8)},async()=>{
+    const downloads=Promise.all(Array.from({length:Math.min(list.length,6)},async()=>{
       while(cursor<list.length){
+        signal.throwIfAborted();
         const entry=list[cursor++];
-        entry.data=await tile(entry.file,signal);
+        entry.data=await tile(entry.file);
       }
     }));
-    return window.KrakenGPU(p,sky(),atlas,list);
+    const abort=new Promise((_,reject)=>{
+      signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+    });
+    const ready=Promise.race([downloads,abort]);
+    if (preview && present && list.length>2) {
+      // While the first distant sectors travel, show a centered first pass.
+      // Subsequent camera movements retain the old full frame until replacement.
+      let previewTimer;
+      const early=await Promise.race([ready.then(()=>false),
+        new Promise(resolve=>{previewTimer=setTimeout(()=>resolve(true),140);})]);
+      clearTimeout(previewTimer);
+      if (early && list[0].data) {
+        const partial=list.filter(n=>n.data);
+        if (partial.length>=2 && partial.length<list.length) {
+          const paint=window.KrakenGPU(p,sky(),atlas,partial,(c,y)=>present(c,y,true),signal);
+          await Promise.all([paint,ready]);
+        }
+      }
+    }
+    await ready;
+    signal.throwIfAborted();
+    const result=await window.KrakenGPU(p,sky(),atlas,list,present,signal);
+    if (!signal.aborted) prefetch(neighbors);
+    return result;
   }
+
   window.KrakenStatic=async(path,token,signal)=>{
     if(!key){
       if(!/^[a-f0-9]{64}$/i.test(token))throw fail();
@@ -124,5 +206,51 @@
     const p=Object.fromEntries(new URL(path,location.origin).searchParams);
     for(const field of ['x','z','zoom','w','h'])p[field]=Number(p[field]);
     return new Response(await draw(p,signal));
+  };
+  window.KrakenStatic.frame=draw;
+})();
+
+// Native pickers keep long modded dimension names accessible on small screens.
+(() => {
+  const world=document.getElementById('world');
+  const hint=document.createElement('div');
+  hint.id='bandHint';
+  hint.hidden=true;
+  hint.textContent='Sin cuevas guardadas en esta zona';
+  document.getElementById('readout').append(hint);
+  const dim=document.createElement('select'), level=document.createElement('select');
+  dim.setAttribute('aria-label','Dimensión');
+  level.setAttribute('aria-label','Capa de terreno');
+  const emit=e=>window.dispatchEvent(new CustomEvent('kraken-layer',{detail:e.target.value}));
+  dim.onchange=level.onchange=emit;
+  let previous='';
+  window.krakenLayers=(layers,id)=>{
+    const current=layers.find(l=>l.id===id);
+    if(!current)return;
+    const dimension=current.dimension??current.id;
+    const fingerprint=JSON.stringify([dimension,layers.map(l=>[l.id,l.name])]);
+    if(previous!==fingerprint){
+      previous=fingerprint;
+      const worlds=layers.filter(l=>l.y==null);
+      const choices=worlds.map(l=>new Option(l.id==='minecraft:overworld'?'Mundo':l.name,l.id));
+      for(const [value,label] of [['minecraft:the_nether','Nether'],['minecraft:the_end','End']]){
+        if(!worlds.some(l=>l.id===value)){
+          const opt=new Option(label+' · sin terreno guardado',value);
+          opt.disabled=true;
+          choices.push(opt);
+        }
+      }
+      dim.replaceChildren(...choices);
+      const bands=layers.filter(l=>l.dimension===dimension && Number.isFinite(l.y));
+      level.replaceChildren(new Option('Superficie',dimension),...bands.map(l=>new Option('Y '+(l.y-8)+' a '+(l.y+7),l.id)));
+      level.disabled=!bands.length;
+      if(!dim.isConnected){
+        world.classList.add('pickers');
+        world.append(dim,level);
+        document.getElementById('layers').hidden=true;
+      }
+    }
+    dim.value=dimension;
+    level.value=id;
   };
 })();

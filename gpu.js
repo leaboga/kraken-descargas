@@ -156,7 +156,10 @@ void main() {
   }
 
   // Same celestial angle, light strengths and shadow reach as AtlasRelief.Sun.
-  function lighting({dayTime=6000,rain,thunder}, layer) {
+  function lighting({dayTime=6000,rain,thunder}, layer, cave) {
+    // The exploration light is deliberately dim and constant under ground.
+    // Block light still supplies the warm, brighter pools around actual lamps.
+    if (cave) return {ambient:156,direct:0,lateral:0,blue:11,warmth:0,sign:1,slope:0};
     const f = ((dayTime-6000)%24000+24000)%24000/24000;
     const angle = (2*f+(1-Math.cos(f*Math.PI))/2)*Math.PI*2/3;
     const up = Math.cos(angle), east = -Math.sin(angle);
@@ -202,7 +205,8 @@ void main() {
     }
   }
 
-  async function render(state, params, sky, atlas, tiles) {
+  async function render(state, params, sky, atlas, tiles, present, signal) {
+    signal?.throwIfAborted();
     const {canvas, gl, uniforms:u, buffer, contacts} = state;
     const {w,h,x,z,zoom,mode,layer} = params;
     const relief = mode === '3d';
@@ -217,8 +221,9 @@ void main() {
     const cx = Math.floor(x/grid), cz = Math.floor(z/grid);
     const center = blocks.get(key(cx>>7,cz>>7));
     const raw = center ? signed(center[((cz&127)*128+(cx&127))*5]) : empty;
-    const altitude = raw===empty ? 70 : raw;
-    const sun = lighting(sky || {},layer);
+    const cave = Number.isFinite(params.y) || /@-?\d+$/.test(layer);
+    const altitude = raw===empty ? (cave ? params.y ?? Number(layer.split('@').pop()) : 70) : raw;
+    const sun = lighting(sky || {},layer,cave);
     const dx = x-cx*grid, dz = z-cz*grid;
     if (canvas.width!==w) canvas.width=w;
     if (canvas.height!==h) canvas.height=h;
@@ -289,7 +294,7 @@ void main() {
           const southDrop = s===empty ? 0 : y-s;
           if (relief) {
             const top = x0+i*grid+rz-2*(y-altitude);
-            if (top>vertical+(plant?2*grid:0) ||
+            if (top>vertical+(plant ? (flags&16 ? 4 : 2)*grid : 0) ||
                 top+2*(grid+Math.max(0,eastDrop,southDrop)) < -vertical) continue;
           }
           const west=halo[pos-1]-y, north=halo[pos-pitch]-y;
@@ -346,8 +351,9 @@ void main() {
         }
       }
       // Let the browser process pan/zoom events while a large view is being built.
-      if (performance.now()-lastYield>18) {
+      if (performance.now()-lastYield>10) {
         await new Promise(resolve=>setTimeout(resolve,0));
+        signal?.throwIfAborted();
         lastYield=performance.now();
       }
     }
@@ -356,6 +362,9 @@ void main() {
       state.image=null;
       throw new Error('No se pudo dibujar el terreno en WebGL.');
     }
+    // Display a completed GPU frame without JPEG encoding, URL creation or decode.
+    // The caller copies it synchronously before the next render reuses the buffer.
+    if (present) return present(canvas,relief ? altitude : 0);
     return new Promise((resolve,reject)=>canvas.toBlob(blob=>{
       if (blob && !gl.isContextLost()) resolve(blob);
       else reject(new Error('No se pudo guardar la vista del mapa.'));
@@ -363,10 +372,10 @@ void main() {
   }
 
   let state, queue = Promise.resolve();
-  window.KrakenGPU = async (params,sky,atlas,tiles) => {
+  window.KrakenGPU = async (params,sky,atlas,tiles,present,signal) => {
     const next = queue.then(()=>{
       if (!state || state.gl.isContextLost()) state=create();
-      return render(state,params,sky,atlas,tiles);
+      return render(state,params,sky,atlas,tiles,present,signal);
     });
     queue = next.then(()=>{},()=>{});
     return next;

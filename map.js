@@ -27,7 +27,10 @@
   const pointers = new Map();
   let layers = [], layer, frame, viewport;
   let clockPending=false;
+  const direct = !!window.KrakenStatic?.frame;
+  const smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches;
   let timer, drawing, busy = false, retryAt = 0, metadataAt = 0, revision = 0;
+  let due = Infinity, work, lastMotion = -Infinity, lastDraw = -Infinity;
 
   let hd = !location.hostname.endsWith('.lhr.life'), updated;
   $('hd').setAttribute('aria-pressed', String(hd));
@@ -41,9 +44,12 @@
   };
   function measure() {
     const width = terrain.clientWidth, height = terrain.clientHeight;
-    // A small overscan keeps the edges filled while dragging.
-    const w = Math.max(128, width * 1.12), h = Math.max(128, height * 1.12);
-    const dpi = Math.min(devicePixelRatio || 1, hd ? 2.5 : 0.95, hd ? 1800/h : 740/h, hd ? 1800/w : 740/w, 1800 / w, 1800 / h, Math.sqrt(2000000 / (w * h)));
+    // Draw beyond the screen so CSS panning can continue between GPU passes.
+    const margin = direct ? 1.42 : 1.12;
+    const w = Math.max(128, width * margin), h = Math.max(128, height * margin);
+    const maxSide = direct ? (hd ? 2800 : 1160) : (hd ? 1800 : 740);
+    const pixels = direct && hd ? (navigator.deviceMemory<=4 ? 2300000 : 3200000) : 2000000;
+    const dpi = Math.min(devicePixelRatio || 1, hd ? 3 : 0.95, maxSide/h, maxSide/w, Math.sqrt(pixels/(w*h)));
     viewport = { width, height, dpi, w: Math.max(128, Math.floor(w * dpi)), h: Math.max(128, Math.floor(h * dpi)) };
   }
 
@@ -60,10 +66,18 @@
     drawing = null;
     if (!layer) return;
     const scale = camera.zoom / viewport.dpi;
-    if (frame && frame.mode === camera.mode) {
+    if (frame && frame.mode === camera.mode && frame.layer === layer.id) {
       const [x, y] = project(frame.x-camera.x, frame.z-camera.z, scale);
-      const ratio = scale * frame.dpi / frame.zoom;
-      frame.img.style.transform = 'translate(-50%, -50%) translate(' + x + 'px,' + y + 'px) scale(' + ratio + ')';
+      const ratio = Math.max(scale * frame.dpi / frame.zoom,
+        viewport.width*frame.dpi/frame.w, viewport.height*frame.dpi/frame.h);
+      const left = Math.max(0,(frame.w*ratio/frame.dpi-viewport.width)/2);
+      const top = Math.max(0,(frame.h*ratio/frame.dpi-viewport.height)/2);
+      const drift = frame.drift * Math.max(0,1-(performance.now()-frame.start)/170)**2;
+      if (Math.abs(drift)>0.05) drawing=requestAnimationFrame(paint);
+      // Stop at the buffered edge while waiting for terrain, never translate
+      // the last good image completely off screen.
+      frame.img.style.transform = 'translate3d(calc(-50% + '+clamp(x,-left,left)+'px),calc(-50% + '+
+        clamp(y+drift,-top,top)+'px),0) scale('+ratio+')';
     }
     $('coords').textContent = 'X ' + Math.round(camera.x) + '   Z ' + Math.round(camera.z);
     const unit = 10 ** Math.floor(Math.log10(75 / scale));
@@ -75,9 +89,15 @@
     $('farther').disabled = camera.zoom <= 0.05;
   }
 
-  function schedule(delay) {
+  function schedule(delay, earliest = false) {
+    const at = Math.max(Date.now()+delay, retryAt);
+    if (earliest && due<=at) return;
     clearTimeout(timer);
-    if (!document.hidden && token) timer = setTimeout(load, Math.max(delay, retryAt-Date.now()));
+    due = Infinity;
+    if (!document.hidden && token) {
+      due=at;
+      timer=setTimeout(()=>{due=Infinity;load();},Math.max(0,at-Date.now()));
+    }
   }
   function changed(delay = 100) {
     if (!layer) return;
@@ -86,7 +106,15 @@
     camera.zoom = clamp(camera.zoom, 0.05, 48);
     revision++;
     if (!drawing) drawing = requestAnimationFrame(paint);
-    schedule(delay);
+    if (work) {
+      const p=work.params;
+      if (p.layer!==layer.id || p.mode!==camera.mode ||
+          (direct && (Math.abs(camera.x-p.x)+Math.abs(camera.z-p.z))*camera.zoom>Math.max(p.w,p.h)*2))
+        work.controller.abort();
+    }
+    // Throttle rather than debounce. Long drags keep requesting new terrain.
+    const gap = direct ? 58 : 240;
+    schedule(delay ? Math.max(0,gap-(performance.now()-lastDraw)) : 0,true);
   }
 
   function center(fit) {
@@ -106,23 +134,30 @@
   }
 
   function clearFrame() {
-    if (frame) URL.revokeObjectURL(frame.img.src);
+    if (frame?.img.src) URL.revokeObjectURL(frame.img.src);
     frame = null;
     terrain.replaceChildren();
     atlas.classList.remove('has-map');
   }
   function choose(next) {
-    const reset = next.id !== layer?.id;
+    if (!next) return;
+    const change = next.id !== layer?.id;
+    const reset = !layer || (layer.dimension ?? layer.id)!==(next.dimension ?? next.id);
     layer = next;
     select.value = next.id;
     $('worldName').textContent = next.name;
     $('tools').hidden = $('world').hidden = false;
-    if (reset) {
-      clearFrame();
-      notice('Cargando el mundo…');
-      center(false);
+    if (change) {
+      if (!frame) notice('Cargando el mundo…');
+      else frame.img.style.opacity = '0.68';
+      if (reset) center(false);
+      else changed(0);
     }
+    window.krakenLayers?.(layers,layer.id);
   }
+  window.addEventListener('kraken-layer', e=>{
+    if (layer?.id!==e.detail) choose(layers.find(l=>l.id===e.detail));
+  });
   async function get(path, signal) {
     if (window.KrakenStatic) return window.KrakenStatic(path, token, signal);
     const result = await fetch(path, {
@@ -155,68 +190,112 @@
     return true;
   }
 
+  function present(source, params, dpi, version, building, altitude=0) {
+    if (layer?.id!==params.layer || camera.mode!==params.mode) return;
+    const old=frame;
+    let img=source;
+    if (direct) {
+      // The WebGL back buffer remains offscreen. Copy only a finished pass to
+      // this front canvas so yielding inside a frame never clears the visible map.
+      img=old?.img ?? document.createElement('canvas');
+      if (img.width!==params.w) img.width=params.w;
+      if (img.height!==params.h) img.height=params.h;
+      img.getContext('2d',{alpha:false}).drawImage(source,0,0);
+      img.setAttribute('role','img');
+      img.setAttribute('aria-label','Terreno de '+layer.name);
+    }
+    img.style.width=params.w/dpi+'px';
+    img.style.height=params.h/dpi+'px';
+    img.style.opacity='';
+    const start=performance.now();
+    let drift=0;
+    if (smooth && old?.layer===params.layer && old.mode===params.mode) {
+      // Moving over a tree or cliff changes the projected origin. Ease just
+      // this height correction, without delaying the user's touch translation.
+      drift=old.drift*Math.max(0,1-(start-old.start)/170)**2 +
+        (old.altitude-altitude)*2*ry*camera.zoom/viewport.dpi;
+      drift=clamp(drift,-viewport.height*.2,viewport.height*.2);
+    }
+    frame={...params,img,dpi,updated,building,version,altitude,drift,start};
+    if (old?.img!==img) terrain.replaceChildren(img);
+    if (old?.img.src) URL.revokeObjectURL(old.img.src);
+    atlas.classList.add('has-map');
+    notice('');
+    if (drawing) cancelAnimationFrame(drawing);
+    paint();
+  }
+
   async function load() {
     if (busy || !token || document.hidden) return;
-    busy = true;
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), hd ? 540000 : 150000);
-    const spinner = setTimeout(() => notice('Actualizando mapa…'), 750);
-    let pending, delay = 15000, version = revision;
+    busy=true;
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(), direct ? 60000 : hd ? 540000 : 150000);
+    let pending, delay=15000, version=revision;
     try {
-      if (Date.now() >= metadataAt && !await metadata(controller.signal)) {
-        delay = 7000;
+      if (Date.now()>=metadataAt && !await metadata(controller.signal)) {
+        delay=7000;
         return;
       }
-      version = revision;
-      const { w, h, dpi } = viewport;
-      if (frame && !frame.building && frame.version === revision && frame.updated === updated) {
+      version=revision;
+      if (frame && !frame.building && frame.version===revision && frame.updated===updated) {
         notice('');
         return;
       }
-      const params = { lite: hd ? 0 : 1, layer: layer.id, x: Math.round(camera.x), z: Math.round(camera.z),
-        zoom: Number(camera.zoom.toFixed(5)), mode: camera.mode, w, h };
-      const response = await get('/api/view?' + new URLSearchParams(params), controller.signal);
-      const building = response.headers.get('X-Atlas-Building') === '1';
-      if (building) delay = 5000;
-      if (version !== revision) return;
-      if (!building || response.headers.get('Content-Type')?.startsWith('image/')) {
-        const img = new Image();
-        img.alt = 'Terreno de ' + layer.name;
-        img.src = pending = URL.createObjectURL(await response.blob());
-        await img.decode();
-        if (version !== revision) return;
-        img.style.width = w/dpi + 'px';
-        img.style.height = h/dpi + 'px';
-        if (frame) URL.revokeObjectURL(frame.img.src);
-        frame = { ...params, img, dpi, updated, building, version };
-        pending = null;
-        terrain.replaceChildren(img);
-        atlas.classList.add('has-map');
-        paint();
+      const moving=direct && frame && performance.now()-lastMotion<115;
+      const quality=moving ? 0.68 : 1;
+      const dpi=viewport.dpi*quality;
+      const params={lite:hd?0:1,layer:layer.id,
+        x:direct ? camera.x : Math.round(camera.x), z:direct ? camera.z : Math.round(camera.z),
+        zoom:Number((camera.zoom*quality).toFixed(5)),mode:camera.mode,
+        w:Math.ceil(viewport.w*quality),h:Math.ceil(viewport.h*quality)};
+      work={controller,params};
+      lastDraw=performance.now();
+      if (direct) {
+        params.y=layer.y;
+        await window.KrakenStatic.frame(params,controller.signal,(canvas,altitude,partial=false)=>{
+          if (!controller.signal.aborted) present(canvas,params,dpi,version,partial||moving,altitude);
+        },!frame);
+        if (moving) delay=Math.max(0,120-(performance.now()-lastMotion));
+        return;
       }
-      notice(building ? 'Completando la vista…' : '');
+      const response=await get('/api/view?'+new URLSearchParams(params),controller.signal);
+      const building=response.headers.get('X-Atlas-Building')==='1';
+      if (building) delay=5000;
+      if (!building || response.headers.get('Content-Type')?.startsWith('image/')) {
+        const img=new Image();
+        img.alt='Terreno de '+layer.name;
+        img.src=pending=URL.createObjectURL(await response.blob());
+        await img.decode();
+        if (controller.signal.aborted) return;
+        present(img,params,dpi,version,building);
+        pending=null;
+      }
+      if (!frame && building) notice('Completando la vista…');
     } catch (error) {
-      if (error.status === 401 || error.status === 403) {
-        token = layer = null;
-        layers = [];
+      if (error.status===401 || error.status===403) {
+        token=layer=null;
+        layers=[];
         select.replaceChildren();
-        $('worldName').textContent = '';
+        $('worldName').textContent='';
         clearFrame();
-        $('world').hidden = $('tools').hidden = true;
+        $('world').hidden=$('tools').hidden=true;
         try { sessionStorage.removeItem(keyName); } catch {}
-        notice('Acceso privado. Abrí el enlace completo de Kraken.', false);
-      } else {
-        const paused = error.status === 429 || error.status === 503;
-        delay = clamp(Number(error.headers?.get('Retry-After')) || 5, 1, 120) * 1000;
-        if (paused) retryAt = Date.now() + delay;
-        notice(paused ? 'Mapa en pausa. Reintentando…' : 'Reconectando al mapa…');
+        notice('Acceso privado. Abrí el enlace completo de Kraken.',false);
+      } else if (!controller.signal.aborted || version===revision) {
+        const paused=error.status===429 || error.status===503;
+        delay=clamp(Number(error.headers?.get('Retry-After')) || 5,1,120)*1000;
+        if (paused) retryAt=Date.now()+delay;
+        if (error.message?.includes('WebGL 2')) notice(error.message,false);
+        else notice(paused?'Mapa en pausa. Reintentando…':'Reconectando al mapa…');
       }
     } finally {
       if (pending) URL.revokeObjectURL(pending);
-      clearTimeout(spinner);
       clearTimeout(timeout);
-      busy = false;
-      schedule(version === revision && !clockPending ? delay : 100);
+      work=null;
+      busy=false;
+      const gap=direct?58:240;
+      schedule(version===revision && !clockPending ? delay :
+        (controller.signal.aborted ? 0 : Math.max(0,gap-(performance.now()-lastDraw))));
       clockPending=false;
     }
   }
@@ -241,6 +320,7 @@
     const [nx, nz] = unproject(toX, toY);
     camera.x += x-nx;
     camera.z += z-nz;
+    lastMotion=performance.now();
     changed();
   }
   function zoom(factor, x = 0, y = 0) { move(x,y,x,y,factor); }
@@ -260,7 +340,13 @@
     const [nx,ny,nd] = gesture();
     move(x,y,nx,ny,nd/d);
   });
-  terrain.addEventListener('lostpointercapture', e => pointers.delete(e.pointerId));
+  function release(e) {
+    if (!pointers.delete(e.pointerId) || pointers.size) return;
+    lastMotion=-Infinity;
+    if (frame?.building || frame?.version!==revision) schedule(0,true);
+  }
+  for (const type of ['lostpointercapture','pointerup','pointercancel'])
+    terrain.addEventListener(type,release);
   terrain.addEventListener('wheel', e => {
     if (!layer) return;
     e.preventDefault();
@@ -290,7 +376,12 @@
   $('fit').onclick = () => center(true);
   $('flat').onclick = () => mode('2d');
   $('relief').onclick = () => mode('3d');
-  window.addEventListener('resize', () => { measure(); changed(160); });
+  window.addEventListener('resize', () => {
+    const dpi=viewport.dpi;
+    measure();
+    camera.zoom *= viewport.dpi/dpi;
+    changed(160);
+  });
   document.addEventListener('visibilitychange', () => {
     pointers.clear();
     schedule(0);
