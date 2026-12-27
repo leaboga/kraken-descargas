@@ -348,7 +348,7 @@
         lastY=eyeY;
       },
       configure(p) {
-        Object.assign(p,{pitch,eyeY,landing,fov:2*Math.atan(lens),far:104});
+        Object.assign(p,{pitch,eyeY,landing,fov:2*Math.atan(lens)});
       },
       get height() {return eyeY??lastY;},
       get min() {return lens>=1.38;},

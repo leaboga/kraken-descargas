@@ -174,10 +174,6 @@
     schedule(delay ? Math.max(0,gap-(performance.now()-lastDraw)) : 0,true);
   }
 
-  window.addEventListener('kraken-detail',()=>{
-    if (camera.mode==='ground') changed(0);
-  });
-
   function center(fit) {
     stopOrbit();
     following=false;
@@ -353,7 +349,7 @@
     if (busy || !token || document.hidden) return;
     busy=true;
     const controller=new AbortController();
-    const timeout=setTimeout(()=>controller.abort(), direct ? 60000 : hd ? 540000 : 150000);
+    const timeout=setTimeout(()=>controller.abort(), direct ? 240000 : hd ? 540000 : 150000);
     let pending, delay=15000, version=revision;
     try {
       if (Date.now()>=metadataAt && !await metadata(controller.signal)) {
@@ -366,7 +362,7 @@
         return;
       }
       const moving=direct && frame && performance.now()-lastMotion<115;
-      const quality=orbit || rotating ? 0.66 : moving ? 0.68 : 1;
+      const quality=hd ? 1 : orbit || rotating ? 0.66 : moving ? 0.68 : 1;
       const dpi=viewport.dpi*quality;
       const params={lite:hd?0:1,layer:layer.id,
         x:direct ? camera.x : Math.round(camera.x), z:direct ? camera.z : Math.round(camera.z),
@@ -575,10 +571,10 @@
       camera.x=hit.x;
       camera.z=hit.z;
       camera.focusY=camera.mode==='3d'?hit.y:null;
-      if (camera.mode==='ground') ground.travel(overview || hit.distant ? null : hit.y);
+      if (camera.mode==='ground') ground.travel(overview ? null : hit.y);
       else {
         camera.zoom=Math.max(camera.zoom,14);
-        if (ground) ground.setHeight(hit.distant ? null : hit.y+1.62);
+        if (ground) ground.setHeight(hit.y+1.62);
       }
       changed(0);
       const block=Math.floor;
