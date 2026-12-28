@@ -6,7 +6,10 @@
   const fail=()=>Object.assign(new Error("Enlace privado inválido"),{status:401});
   async function read(url,label,signal,immutable=false){
     const res=await fetch(url,{signal,referrerPolicy:'no-referrer',credentials:'omit',cache:immutable?'force-cache':'no-store',redirect:'error'});
-    if(!res.ok)throw new Error("Mapa no disponible");
+    if(!res.ok){
+      if(res.status===404 && immutable)lastMap=0;
+      throw new Error("Mapa no disponible");
+    }
     return decrypt(new Uint8Array(await res.arrayBuffer()),label);
   }
   async function decrypt(data,label){
@@ -59,13 +62,13 @@
     window.dispatchEvent(new Event('kraken-clock'));
   });
   function sky(){
-    if(lightMode!=='last')return {layers:info.layers,updated:info.updated+lightMode,
+    if(lightMode!=='last')return {layers:info.layers,updated:(info.revision??info.updated)+lightMode,
       lightMode,dayTime:lightMode==='day'?6000:18000,rain:false,thunder:false,live:false,exact:true};
     const fresh=clock && Date.now()-clock.received<60000;
     const c=fresh?clock:info;
     const live=!!(fresh && c.live);
     const elapsed=live&&c.cycling?Math.max(0,Math.min(30000,Date.now()-c.ts)):0;
-    return {layers:info.layers,updated:info.updated,dayTime:c.dayTime+Math.floor(elapsed/50),rain:c.rain,thunder:c.thunder,live,exact:!!c.exact,lightMode};
+    return {layers:info.layers,updated:(info.revision??info.updated),dayTime:c.dayTime+Math.floor(elapsed/50),rain:c.rain,thunder:c.thunder,live,exact:!!c.exact,lightMode};
   }
   async function shapes(name,signal){
     const raw=await read(name,name,signal,true);
@@ -92,9 +95,9 @@
       powderSnow:payload.powderSnow,snowEdge:payload.snowEdge,turf:payload.turf,edge:payload.edge,dirt:payload.dirt,grass:new Set(payload.grass),rims:new Set(payload.rims)};
   }
   async function manifest(signal){
-    if(!info||Date.now()-lastMap>120000){
+    if(!info||Date.now()-lastMap>=30000){
       try{
-        const next=json(await read('map.bin?t='+Math.floor(Date.now()/60000),'map.bin',signal));
+        const next=json(await read('map.bin?t='+Math.floor(Date.now()/30000),'map.bin',signal));
         if(next.atlas!==info?.atlas || next.models!==info?.models){
           const [image,models]=await Promise.all([read(next.atlas,next.atlas,signal,true),
             next.models?shapes(next.models,signal):null]);
@@ -248,7 +251,15 @@
       info.loaded=index;
     }
     const {list,neighbors}=sectors(p);
-    active={index,p};
+    // Large Voxy views can exceed the LRU. Keep the current view across
+    // camera moves and reuse only content-addressed tiles that still match.
+    const previous=active?.visible;
+    const visible=new Map();
+    for(const entry of list){
+      const data=previous?.get(entry.file);
+      if(data)visible.set(entry.file,data);
+    }
+    active={index,p,visible};
     if(!index || !list.length)window.krakenEmpty(!list.length);
     const needed=new Set(list.map(n=>n.file));
     const exterior=index && p.mode==='ground' && info.files[[p.layer.split('@')[0],1,Math.floor(p.x/128),Math.floor(p.z/128)].join('/')];
@@ -265,7 +276,8 @@
       while(cursor<list.length){
         signal.throwIfAborted();
         const entry=list[cursor++];
-        entry.data=await tile(entry.file);
+        entry.data=visible.get(entry.file)??await tile(entry.file);
+        visible.set(entry.file,entry.data);
       }
     }));
     const abort=new Promise((_,reject)=>{
