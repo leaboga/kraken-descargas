@@ -2,15 +2,20 @@
 (() => {
   'use strict';
   let key, info, atlas, lastMap=0, lastAddress=0, clock, endpoint, updating;
+  const surfaceOnly=!new URLSearchParams(location.hash.slice(1)).has('k');
   const cache=new Map();
   const fail=()=>Object.assign(new Error("Enlace privado inválido"),{status:401});
   async function read(url,label,signal,immutable=false){
+    if(surfaceOnly){
+      if(!/^(?:map|[0-9a-f]{32})\.bin(?:\?t=\d+)?$/.test(url))throw new Error("Recurso de terreno inválido");
+      url='open-'+url;
+    }
     const res=await fetch(url,{signal,referrerPolicy:'no-referrer',credentials:'omit',cache:immutable?'force-cache':'no-store',redirect:'error'});
     if(!res.ok){
       if(res.status===404 && immutable)lastMap=0;
       throw new Error("Mapa no disponible");
     }
-    return decrypt(new Uint8Array(await res.arrayBuffer()),label);
+    return surfaceOnly ? res.arrayBuffer() : decrypt(new Uint8Array(await res.arrayBuffer()),label);
   }
   async function decrypt(data,label){
     if(data.length<28||data.length>16777216)throw new Error("Formato inválido");
@@ -109,7 +114,7 @@
         info=next;lastMap=Date.now();
       }catch(e){if(!info)throw e;}
     }
-    if(location.protocol==='https:' && (!clock||Date.now()-clock.received>9000))syncClock();
+    if(!surfaceOnly && location.protocol==='https:' && (!clock||Date.now()-clock.received>9000))syncClock();
     return sky();
   }
   const pending=new Map();
@@ -307,7 +312,7 @@
   }
 
   window.KrakenStatic=async(path,token,signal)=>{
-    if(!key){
+    if(!surfaceOnly && !key){
       if(!/^[a-f0-9]{64}$/i.test(token))throw fail();
       const bytes=new Uint8Array(token.match(/../g).map(v=>parseInt(v,16)));
       key=await crypto.subtle.importKey('raw',bytes,'AES-GCM',false,['decrypt']);

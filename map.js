@@ -11,6 +11,7 @@
     if (key !== null) sessionStorage.setItem(keyName, key);
     else token = sessionStorage.getItem(keyName);
   } catch { /* El navegador privado puede bloquear el almacenamiento. */ }
+  if(window.KrakenStatic && key===null) token='surface';
   window.addEventListener('hashchange', () => {
     if (location.hash) location.reload();
   });
